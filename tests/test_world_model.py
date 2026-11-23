@@ -109,3 +109,30 @@ def test_add_session_distinct_channels_coexist():
     wm.add_session(Session(host="127.0.0.1", channel="ssh"))
     wm.add_session(Session(host="127.0.0.1", channel="evil-winrm"))
     assert len(wm.sessions) == 2
+
+
+def test_a_real_name_replaces_the_fallback_name():
+    w = WorldModel(scope=Scope.from_lines(["10.0.0.0/24"]))
+    w.add_service("10.0.0.5", 10428, name="unknown-10428")
+    w.add_service("10.0.0.5", 10428, name="ssl")
+    assert w.hosts["10.0.0.5"].services[0].name == "ssl"
+    w.add_service("10.0.0.5", 10428, name="http")
+    assert w.hosts["10.0.0.5"].services[0].name == "ssl"     # a real name is never overwritten
+
+
+def test_a_placeholder_name_never_replaces_the_fallback_name():
+    w = WorldModel(scope=Scope.from_lines(["10.0.0.0/24"]))
+    w.add_service("10.0.0.5", 10428, name="unknown-10428", version="unidentified (tls: no)")
+    for junk in ("unknown", " TcpWrapped ", "?"):
+        w.add_service("10.0.0.5", 10428, name=junk)
+    svc = w.hosts["10.0.0.5"].services[0]
+    assert (svc.name, svc.version) == ("unknown-10428", "unidentified (tls: no)")
+    w.add_service("10.0.0.5", 10428, name="https", version="x")
+    assert (svc.name, svc.version) == ("https", "x")
+
+
+def test_a_real_name_without_version_clears_the_fallback_note():
+    w = WorldModel(scope=Scope.from_lines(["10.0.0.0/24"]))
+    w.add_service("10.0.0.5", 10428, name="unknown-10428", version="unidentified (tls: no)")
+    w.add_service("10.0.0.5", 10428, name="https")
+    assert w.hosts["10.0.0.5"].services[0].version is None

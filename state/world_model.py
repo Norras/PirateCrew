@@ -13,10 +13,50 @@ off-list) and never imports the `tools` package (`tools.registry` imports
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 
 import scope
+
+# Service names that say nothing: they never replace an existing name.
+_PLACEHOLDER_NAMES = ("", "?", "unknown", "tcpwrapped")
+
+
+_PARAM_RE = re.compile(r"^[A-Za-z0-9_.\[\]][A-Za-z0-9_.\[\]-]*$")  # no leading '-' (option injection)
+_PATH_RE = re.compile(r"^[A-Za-z0-9._~/%=?\[\]-]+$")
+_METHOD_RE = re.compile(r"^[A-Za-z]{1,10}$")  # HTTP verb: letters only (no space/metachar/flag)
+
+
+def vector_rejection_reason(path: str, param: str, method: str = "GET") -> str | None:
+    """Why (path, param, method) is not an acceptable vector locus; None = valid.
+
+    path, param and method are later spliced into a URL/argv: each must be a
+    plain token (no option-like start, no authority, no traversal, no shell or
+    delimiter characters) so a target-controlled value cannot inject an argument.
+    """
+    if not isinstance(path, str) or not path:
+        return "empty path"
+    if any(ord(c) < 32 or ord(c) == 127 for c in path):
+        return "control character in path"
+    if path[0] in "/-":
+        return "path starts with '/' or '-'"
+    if "//" in path or "://" in path:
+        return "scheme or double slash in path"
+    if ".." in path:
+        return "'..' in path"
+    for ch in (":", "@", "&"):
+        if ch in path:
+            return f"'{ch}' in path"
+    if path.count("?") > 1:
+        return "more than one '?' in path"
+    if not _PATH_RE.match(path):
+        return "disallowed character in path"
+    if not isinstance(param, str) or not _PARAM_RE.match(param):
+        return "invalid param"
+    if not isinstance(method, str) or not _METHOD_RE.match(method):
+        return "invalid method"
+    return None
 
 
 @dataclass
@@ -55,6 +95,20 @@ class Session:
     authorized: bool = False  # session obtained through an explicitly authorized action
 
 
+@dataclass
+class Vector:
+    """A concrete locus on a service where a technique applies (e.g. a URL
+    parameter). Never carries a host: `path` is relative to the service."""
+    host: str
+    port: int
+    service: str
+    vector_kind: str
+    path: str
+    param: str = ""
+    method: str = "GET"
+    detail: str = ""
+
+
 def inputs_fingerprint(inputs: dict) -> str:
     """Stable fingerprint of the inputs actually used by a technique.
 
@@ -76,6 +130,7 @@ class WorldModel:
     sessions: list[Session] = field(default_factory=list)
     evidence: list[dict] = field(default_factory=list)
     technique_ledger: dict[tuple[str, str, str, str, int], str] = field(default_factory=dict)
+    vectors: list[Vector] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         """JSON-serializable snapshot of the model (secrets in clear).
@@ -88,6 +143,7 @@ class WorldModel:
             "loot": list(self.loot),
             "sessions": [asdict(s) for s in self.sessions],
             "evidence": list(self.evidence),
+            "vectors": [asdict(v) for v in self.vectors],
             "technique_ledger": [
                 {"host": h, "service": svc, "technique": t,
                  "inputs_fp": fp, "port": port, "status": status}
@@ -126,14 +182,50 @@ class WorldModel:
                 # Dedup by (port, proto), but enrich a service first seen
                 # anonymously: an initial name='' would make it invisible to the
                 # planner (plan_tasks filters on svc.name) — a silent loss.
+                # An "unknown-<port>" fallback name is replaceable by a real one
+                # (and so is the fallback note that came with it).
+                # A placeholder ("unknown", "tcpwrapped", "?") is not a real name: it
+                # never replaces an existing one.
+                real = name.strip().lower() not in _PLACEHOLDER_NAMES
                 if name and not existing.name:
                     existing.name = name
+                elif name and real and existing.name.startswith("unknown-") \
+                        and not name.startswith("unknown-"):
+                    existing.name = name
+                    existing.version = None      # drop the fallback note too
                 if version and not existing.version:
                     existing.version = version
                 return existing
         svc = Service(host=host, port=port, proto=proto, name=name, version=version)
         h.services.append(svc)
         return svc
+
+    def add_vector(self, host: str, port: int, service: str, vector_kind: str,
+                   path: str, param: str = "", method: str = "GET",
+                   detail: str = "") -> Vector | None:
+        """Register an attack vector, deduplicated by (host, port, service,
+        path, param, method); returns the existing or the new one, or None
+        when the vector is rejected (invalid path/param, bad port, or no such
+        known service on the host)."""
+        if vector_rejection_reason(path, param, method) is not None:
+            return None
+        if not isinstance(port, int) or port <= 0:
+            return None
+        h = self.hosts.get(host)
+        if h is None or not any(s.port == port and s.name == service for s in h.services):
+            return None
+        key = (host, port, service, path, param, method)
+        for v in self.vectors:
+            if (v.host, v.port, v.service, v.path, v.param, v.method) == key:
+                return v
+        vec = Vector(host=host, port=port, service=service, vector_kind=vector_kind,
+                     path=path, param=param, method=method, detail=detail)
+        self.vectors.append(vec)
+        return vec
+
+    def vectors_for(self, host: str, service: str, port: int) -> list[Vector]:
+        return [v for v in self.vectors
+                if v.host == host and v.service == service and v.port == port]
 
     # ------------------------------------------------------------------ #
     # Findings

@@ -17,8 +17,16 @@ from offense.guardrails import (GuardrailError, _host_candidates, _host_kind,
 from state.mission_io import mission_dir
 
 
-def build_author_prompt(service: str, context: str) -> str:
+def build_author_prompt(service: str, context: str, vector_mode: bool = False) -> str:
     """Constrained instruction: a single JSON object, template without metacharacters."""
+    vector_rule = ""
+    if vector_mode:
+        vector_rule = (
+            "\nThis technique applies to an attack VECTOR of the service: the "
+            "command_template MUST also use the placeholders {path} (path relative to "
+            "the service, never a host) and {param} (single parameter), and MUST NEVER "
+            "contain a literal path or parameter name."
+        )
     return (
         f"Propose ONE offensive technique for the \"{service}\" service, against an "
         "authorized target and within scope.\n"
@@ -34,6 +42,7 @@ def build_author_prompt(service: str, context: str) -> str:
         "a technique with literal values is not reusable.\n"
         "FORBIDDEN: shell metacharacters (; | & > < ` $) and any destructive "
         "action (deletion, formatting, shutdown, denial of service)."
+        + vector_rule
     )
 
 
@@ -107,11 +116,12 @@ def _well_typed(d: dict) -> bool:
     return isinstance(d.get("opens_session", False), bool)
 
 
-def author_technique(service: str, context: str, llm_invoke) -> Technique | None:
+def author_technique(service: str, context: str, llm_invoke,
+                     vector_mode: bool = False) -> Technique | None:
     """Technique tagged `llm`, or None if unreadable / badly typed / template refused.
     Never raises: a failed LLM call or an unexpected response yields None."""
     try:
-        d = parse_technique(llm_invoke(build_author_prompt(service, context)))
+        d = parse_technique(llm_invoke(build_author_prompt(service, context, vector_mode)))
     except Exception:  # noqa: BLE001 - API unavailable, response without .content...: no proposal
         return None
     if d is None or not _well_typed(d):
@@ -132,6 +142,8 @@ def author_technique(service: str, context: str, llm_invoke) -> Technique | None
         reject = "shell metacharacter or destructive action"
     elif "{target}" not in tpl:
         reject = "template without {target} placeholder (target not guaranteed in scope)"
+    elif vector_mode and not ("{path}" in tpl and "{param}" in tpl):
+        reject = "vector technique without {path}/{param} placeholder"
     elif host_literals(tpl):
         reject = f"literal host/IP forbidden: {', '.join(host_literals(tpl))}"
     else:
@@ -146,6 +158,8 @@ def author_technique(service: str, context: str, llm_invoke) -> Technique | None
         except Exception:
             pass
         return None
+    if vector_mode:                                   # the vector is the prerequisite, whatever the LLM said
+        tech.requires = {"vector"}
     return tech
 
 
@@ -214,6 +228,33 @@ def _flag_value_is_literal(template: str) -> bool:
     return False
 
 
+_VECTOR_URL_SEGMENT = re.compile(r"\{target\}(?::(?:\{port\}|\d+))?/([^\s'\"]*)")
+_VECTOR_PARAM_FLAGS = frozenset({"-p", "--param"})
+
+
+def _vector_not_parameterized(t) -> bool:
+    """True if `t` is a vector-mode technique whose locus/param is NOT fully
+    parameterized (a runtime path/param would leak into the shared RAG).
+    Vector mode = `{path}`/`{param}` in the template or `vector` in requires.
+    Fail-closed: any doubt -> True."""
+    tpl = t.command_template
+    if not isinstance(tpl, str):
+        return True
+    if not ("{path}" in tpl or "{param}" in tpl or "vector" in (t.requires or ())):
+        return False  # not vector mode: unchanged behavior
+    segments = _VECTOR_URL_SEGMENT.findall(tpl)
+    if not segments or any(s != "{path}" for s in segments):
+        return True
+    try:
+        argv = tokenize_argv(tpl)
+    except GuardrailError:
+        return True
+    for i in range(len(argv) - 1):
+        if argv[i] in _VECTOR_PARAM_FLAGS and argv[i + 1] != "{param}":
+            return True
+    return False
+
+
 def _rag_candidate(t, forbidden) -> dict | None:
     """What would be stored for `t` ({id, text, metadata}), or None if the filter
     discards it. May raise on a malformed technique (handled by the caller)."""
@@ -229,7 +270,8 @@ def _rag_candidate(t, forbidden) -> dict | None:
     # Scan ALL persisted content (page_content + metadata), not a
     # subset of fields.
     scanned = text + " " + " ".join(str(v) for v in meta.values())
-    if _carries_target_data(scanned, forbidden) or _flag_value_is_literal(t.command_template):
+    if _carries_target_data(scanned, forbidden) or _flag_value_is_literal(t.command_template) \
+            or _vector_not_parameterized(t):
         return None  # mission-specific → never in the shared RAG
     digest = hashlib.sha1(
         f"{t.service}|{t.command_template}".encode("utf-8")).hexdigest()[:16]

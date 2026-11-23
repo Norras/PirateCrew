@@ -112,3 +112,19 @@ def test_http_get_audit_drops_userinfo_and_query(_isolate, monkeypatch):
     assert "hunter2" not in audit                        # userinfo dropped
     assert "SEKRET123" not in audit                      # query token dropped
     assert "admin:" not in audit
+
+
+def test_http_crawl_audit_drops_userinfo_and_query(_isolate, monkeypatch):
+    scope.set_active_scope(Scope.from_lines(["10.10.10.0/24"]))
+
+    class _Boom:
+        def __init__(self, *a, **k):
+            raise OSError("no network in test")
+
+    monkeypatch.setattr(reg.http.client, "HTTPConnection", _Boom)
+    reg.http_crawl.invoke({"url": "http://admin:hunter2@10.10.10.5/app?token=SEKRET123", "max_pages": 1})
+    audit = _read(_isolate)
+    assert "HTTP_CRAWL" in audit
+    assert "10.10.10.5" in audit
+    assert "hunter2" not in audit
+    assert "SEKRET123" not in audit

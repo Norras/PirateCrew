@@ -24,12 +24,13 @@ import shutil
 import subprocess
 import http.client
 from datetime import datetime
-from urllib.parse import urlparse
+from html.parser import HTMLParser
+from urllib.parse import urlparse, urljoin, parse_qsl, quote
 
 from langchain_core.tools import tool
 
 from scope import assert_in_scope, ScopeError, _audit_escape
-from state.world_model import WorldModel, Credential, Session
+from state.world_model import WorldModel, Credential, Session, vector_rejection_reason
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 AUDIT_LOG = os.path.join(PROJECT_ROOT, "audit.log")
@@ -63,10 +64,12 @@ def _validate_target(target: str) -> str:
     Single chokepoint: first the syntactic filter (metacharacter rejection),
     then `assert_in_scope` (fail-closed: raises `ScopeError` if no scope is
     active or the target is outside the allowlist). Returns the normalized IP
-    returned by `assert_in_scope`. Defaults to `127.0.0.1` when empty — which
-    is also subject to the scope check.
+    returned by `assert_in_scope`. No implicit default: an empty target is
+    refused (`ScopeError`), never replaced by a host the operator did not name.
     """
-    target = (target or "").strip() or "127.0.0.1"
+    target = (target or "").strip()
+    if not target:
+        raise ScopeError("Target refused: no target given")
     if not _TARGET_RE.match(target):
         raise ValueError(f"Invalid target (disallowed characters): {target!r}")
     return assert_in_scope(target)
@@ -286,6 +289,128 @@ def http_get_listing(url: str) -> str:
     return "\n\n".join(parts)
 
 
+class _CrawlParser(HTMLParser):
+    """Collects <a href> and <form> (action, method, field names). Never raises on bad HTML."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.hrefs: list[str] = []
+        self.forms: list[dict] = []
+        self._form = None
+
+    def handle_starttag(self, tag, attrs):
+        a = {k.lower(): (v or "") for k, v in attrs}
+        if tag == "a" and "href" in a:
+            self.hrefs.append(a["href"].strip())
+        elif tag == "form":
+            self._form = {"action": a.get("action", "").strip(),
+                          "method": (a.get("method") or "GET").upper(), "fields": []}
+            self.forms.append(self._form)
+        elif tag in ("input", "textarea", "select") and self._form is not None:
+            name = a.get("name", "").strip()
+            if name and name not in self._form["fields"]:
+                self._form["fields"].append(name)
+
+    def handle_endtag(self, tag):
+        if tag == "form":
+            self._form = None
+
+
+def _crawl_local_path(ref: str, base_path: str):
+    """Resolve `ref` against `base_path` into a same-host absolute path (with query), or None.
+    Refuses anything carrying a scheme/host (external, protocol-relative, mailto:...),
+    anchors and `..`: the crawler stays on the service's own host."""
+    ref = (ref or "").strip()
+    if not ref or ref.startswith("#") or ".." in ref:
+        return None
+    u = urlparse(ref)
+    if u.scheme or u.netloc or (":" in ref.split("?", 1)[0].split("/", 1)[0]):
+        return None
+    return urljoin(base_path or "/", ref.split("#", 1)[0])
+
+
+def _crawl_candidates(html: str, base_path: str) -> tuple[list[dict], list[str]]:
+    """(candidates, hrefs) of a page, parsed once: query-string links (one candidate per
+    parameter, `path` without `&`) and form fields; candidates rejected by the shared
+    vector validator are dropped. Pure, no network. Same-host only."""
+    parser = _CrawlParser()
+    try:
+        parser.feed(html or "")
+    except Exception:  # noqa: BLE001 - malformed HTML must not break the crawl
+        pass
+    out: list[dict] = []
+
+    def add(c):
+        if c not in out and vector_rejection_reason(c["path"], c["param"], c["method"]) is None:
+            out.append(c)
+
+    for href in parser.hrefs:
+        full = _crawl_local_path(href, base_path)
+        if not full or "?" not in full:
+            continue
+        path_only, query = full.split("?", 1)
+        for name, value in parse_qsl(query, keep_blank_values=True):
+            add({"kind": "url-param", "path": f"{path_only.lstrip('/')}?{name}={quote(value, safe='')}",
+                 "param": name, "method": "GET"})
+    for form in parser.forms:
+        full = _crawl_local_path(form["action"], base_path) if form["action"] else (base_path or "/")
+        if not full:
+            continue
+        path_only = full.split("?", 1)[0].lstrip("/")
+        for name in form["fields"]:
+            p = path_only if form["method"] == "POST" else f"{path_only}?{name}=1"
+            add({"kind": "form", "path": p, "param": name, "method": form["method"]})
+    return out, parser.hrefs
+
+
+@tool
+def http_crawl(url: str, max_pages: int = 20) -> str:
+    """Crawl an AUTHORIZED web service (bounded, same host only) and list candidate attack
+    loci: links with query parameters and form fields. Reuses http_get: scope validation
+    is inherited. Never follows external or out-of-scope links. Stdlib only."""
+    try:
+        if not url.startswith(("http://", "https://")):
+            url = "http://" + url
+        parsed = urlparse(url)
+        root = f"{parsed.scheme}://{parsed.netloc}"
+        try:
+            budget = max(1, min(int(max_pages), 50))
+        except (TypeError, ValueError):
+            budget = 20
+        _audit("HTTP_CRAWL", _audit_url(url))
+        queue = [parsed.path or "/"]
+        seen: set[str] = set()
+        found: list[dict] = []
+        fetched = 0
+        while queue and fetched < budget:
+            path = queue.pop(0)
+            if path in seen:
+                continue
+            seen.add(path)
+            resp = http_get.invoke({"url": root + path})
+            fetched += 1
+            head, _, body = str(resp).partition("\n")
+            if "→ HTTP " not in head:
+                continue  # connection failure message: nothing to parse
+            cands, hrefs = _crawl_candidates(body, path)
+            for c in cands:
+                if c not in found:
+                    found.append(c)
+            for href in hrefs:
+                full = _crawl_local_path(href, path)
+                if full:
+                    page = full.split("?", 1)[0]
+                    if page not in seen and page not in queue:
+                        queue.append(page)
+        if not found:
+            return f"{url} → crawl: {fetched} page(s), no candidate locus found"
+        lines = [f"{url} → crawl: {fetched} page(s), {len(found)} candidate locus(i)"]
+        lines += [f"- [{c['kind']}] {c['method']} {c['path']} (param={c['param']})" for c in found]
+        return "\n".join(lines)
+    except Exception as exc:  # noqa: BLE001 - a tool never raises (includes ScopeError)
+        return f"Crawl of {url} refused or failed ({type(exc).__name__}: {exc})"
+
+
 # --------------------------------------------------------------------------- #
 # Domain: ad (Active Directory / SMB)
 # --------------------------------------------------------------------------- #
@@ -340,12 +465,22 @@ def make_report_finding_tool(world: WorldModel):
     def report_finding(kind: str, host: str, detail: str = "", service: str = "",
                         port: int = 0, principal: str = "", secret: str = "",
                         cred_kind: str = "", loot: str = "",
-                        session_channel: str = "", session_handle: str = "") -> str:
+                        session_channel: str = "", session_handle: str = "",
+                        vector_kind: str = "", path: str = "", param: str = "",
+                        method: str = "GET") -> str:
         """Record a STRUCTURED finding in the world model.
 
-        kind ∈ service | credential | session | loot | note. `host` = the IP
-        concerned (classified in/out of scope by the model). The other
-        fields depend on the kind."""
+        kind ∈ service | credential | session | loot | note | suspect_host | vector. `host` =
+        the IP concerned (classified in/out of scope by the model). The other
+        fields depend on the kind.
+
+        suspect_host: an in-scope IP you have reason to believe is alive although it
+        did not answer the discovery sweep (e.g. nmap "Host seems down ... try -Pn",
+        the IP cited in retrieved data); give the reason in `detail`. The orchestrator
+        port-scans it without discovery (like nmap -Pn) at the end of the cycle.
+
+        vector: a concrete locus of a service (host/port/`service` + relative `path`,
+        single `param`, `method`, `vector_kind`); never put a host in `path`."""
         world.add_evidence({
             "kind": kind, "host": host, "service": service, "port": port,
             "principal": principal, "detail": detail,
@@ -371,6 +506,16 @@ def make_report_finding_tool(world: WorldModel):
                 host=host, channel=session_channel, handle=session_handle))
         elif kind == "loot":
             world.add_loot({"host": host, "detail": detail, "loot": loot})
+        elif kind == "vector":
+            reason = vector_rejection_reason(path, param, method)
+            if reason is not None:
+                return f"rejected: {reason}"
+            try:
+                p = int(port or 0)
+            except (TypeError, ValueError):
+                p = 0
+            if world.add_vector(host, p, service, vector_kind, path, param, method) is None:
+                return "rejected: unknown host/service/port or invalid vector"
         # kind == "note": the raw trace in evidence is enough
         return f"Finding '{kind}' recorded for {host or '(no host)'}."
 
@@ -384,6 +529,6 @@ MANDATORY_TOOLS = [log_audit_event, scope_check]
 
 TOOL_CATALOG = {
     "network": [nmap_scan, tcp_port_check],
-    "web": [http_fingerprint, http_get, http_get_listing],
+    "web": [http_fingerprint, http_get, http_get_listing, http_crawl],
     "ad": [smb_port_probe, smb_list_shares],
 }

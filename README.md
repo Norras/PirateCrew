@@ -129,6 +129,12 @@ local, not versioned):
 cp lab/operator-smb.yaml catalog/operator/smb.yaml
 ```
 
+To also test the discovered web vectors (SQL injection per URL parameter):
+
+```bash
+cp lab/operator-web-sqli.yaml catalog/operator/web-sqli.yaml
+```
+
 A `scan and enumerate 192.0.2.2` mission then chains: recon → reading the intranet →
 retrieving the password → authenticated listing of the `archives` share.
 
@@ -198,10 +204,39 @@ Then, in natural language:
 
 ```
 You > scan and enumerate 10.10.10.5
+You > audit the whole scope
 ```
 
 The supervisor recognizes an autonomous mission, loads the scope, then runs the
-loop. The final answer summarizes the findings (hosts, services, credentials...) and
+loop. The first IP of the request becomes the mission's target; with no IP, the
+mission covers the whole scope (sweep capped at 256 hosts, announced if exceeded) —
+there is no implicit default host.
+
+Reconnaissance starts with a **two-pass host-discovery sweep**. First pass, all
+techniques in parallel: an ICMP ping, TCP connections on 30 common ports (plus any
+port named in the request; open *or* refused counts as alive), and UDP requests
+(IKE, DNS, NTP, SNMP, NetBIOS). Second pass, on the hosts still silent: a raw-packet
+`nmap -sn` run inside the network perimeter (skipped, and announced, if nmap or the
+perimeter is missing). Only live hosts are port-scanned — including the full-range
+1-65535 escalation — so the empty addresses of a large scope stay cheap (an empty
+/24 costs ~20 s for the first pass; the nmap pass runs only on the hosts still
+silent, is announced, and is capped at 3 minutes). The ping needs
+`net.ipv4.ping_group_range` to include the user (Kali's default does); the nmap pass
+relies on nmap's raw-socket capabilities (`--privileged`). A host silent to every technique is still
+missed, unless you name it as the target.
+
+Open ports left without a name are then identified (a TLS test, then `nmap -sV` inside the
+network perimeter); a port still unknown gets the name `unknown-<port>` and goes to the LLM
+technique author.
+
+Skipped hosts are recovered when there is a reason to think they exist: an in-scope
+IP seen in data collected on another host, or flagged by an agent
+(`report_finding(kind="suspect_host")`), gets a port scan without discovery (like
+`nmap -Pn`: the ports the request asks for, then 1-65535) at the end of the cycle —
+capped at 8 hosts per mission, the rest announced once. Each scan is announced before it
+starts and leaves a `PN_SCAN` line in `audit.log`.
+
+The final answer summarizes the findings (hosts, services, credentials...) and
 **flags any missing tool** to install.
 
 Prompt commands (in addition to natural language):

@@ -187,6 +187,11 @@ def test_node_recon_audits_the_scan(monkeypatch):
     import scope as scope_mod
     from pathlib import Path
     _patch_fake_agent(monkeypatch)
+    monkeypatch.setattr(orch, "_host_answers", lambda h, p, timeout=1.0: False)
+    monkeypatch.setattr(orch, "_icmp_answers", lambda h, timeout=1.0: False)
+    monkeypatch.setattr(orch, "_udp_answers", lambda h, p, d, timeout=1.0: False)
+    monkeypatch.setattr(orch, "_icmp_available", lambda: True)
+    monkeypatch.setattr(orch, "nmap_discover", lambda hosts, tcp_ports, **kw: (set(), None))
     monkeypatch.setattr(orch, "_port_open", lambda h, p, timeout=1.0: False)
     w = WorldModel(scope=Scope.from_lines(["127.0.0.1/32"]))
     orch._MISSIONS["t_audit_recon"] = w

@@ -1,10 +1,18 @@
+import ipaddress
 import os
 import re
 import shutil
 import socket
+import ssl
+import struct
+import threading
 import offense.executor
 import offense.netns
 import offense.catalog_author
+try:
+    import resource
+except ImportError:  # Windows
+    resource = None
 from typing import TypedDict, List, Dict, Any, Literal
 from dotenv import load_dotenv
 from langchain_anthropic import ChatAnthropic
@@ -12,7 +20,7 @@ from langgraph.graph import StateGraph, START, END
 from langgraph.checkpoint.memory import MemorySaver
 
 from scope import load_scope, set_active_scope, ScopeError, _audit as _audit_event
-from state.world_model import WorldModel, Credential, Session, inputs_fingerprint
+from state.world_model import WorldModel, Credential, Session, Vector, inputs_fingerprint
 from state import mission_io
 from catalog import load_catalog, techniques_for, technique_by_id
 
@@ -118,7 +126,7 @@ def resume_with_authorization(prev_thread_id: str, host: str, target: str) -> st
         return None
     if authorize_sessions(world, host) == 0:
         return None
-    new_id = mission_io.new_mission_id(target)
+    new_id = mission_io.new_mission_id(target or "scope")
     _MISSIONS[new_id] = world
     # The LLM technique overlay follows the world: without it, the technique the
     # operator just authorized would no longer be plannable (the author does not
@@ -223,6 +231,16 @@ _HOSTPORT_RE = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}:(\d{1,5})\b")
 _PORTWORD_RE = re.compile(r"\bports?\s+(\d{1,5})\b", re.IGNORECASE)
 
 
+_REQUEST_IP_RE = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b")
+
+
+def target_from_request(text: str) -> str:
+    """Target of a REPL request: its first IPv4, otherwise "" — the whole scope.
+    No implicit default host (formerly 127.0.0.1)."""
+    m = _REQUEST_IP_RE.search(text or "")
+    return m.group(0) if m else ""
+
+
 def requested_ports(text: str) -> list[int]:
     """Ports explicitly named in a request (`ip:port`, `port N`).
     Bounded to 1..65535, deduplicated, sorted."""
@@ -260,7 +278,7 @@ SERVICE_DOMAIN = {
 # `tool` is NOT here is considered to depend on an external binary,
 # checked through shutil.which (see technique_available / "missing tool" escalation).
 PYTHON_TOOLS = {
-    "tcp_port_check", "http_fingerprint", "http_get", "http_get_listing", "smb_port_probe",
+    "tcp_port_check", "http_fingerprint", "http_get", "http_get_listing", "http_crawl", "smb_port_probe",
     "scope_check", "log_audit_event", "report_finding",
 }
 
@@ -298,6 +316,11 @@ def _render_subs(host: str, port: int = 0, creds: list | None = None,
                     password=creds[0].secret, secret=creds[0].secret)
     if context and "share" in context:
         subs["share"] = context["share"]
+    if context:
+        # Vector (relative path + single parameter): never a host, the host stays {target}.
+        for key in ("path", "param", "method"):
+            if key in context:
+                subs[key] = context[key]
     return subs
 
 
@@ -367,7 +390,7 @@ def master_supervisor(state: MissionState) -> Literal["delegate_pirate", "delega
 Analyze the user's request and pick the strategy among these four exact options:
 - "delegate_pirate": if the request concerns theory, courses, Active Directory protocols, methodologies or tactical documentation (RAG).
 - "delegate_analyst": if the request contains source code, a script (Python, Bash, PowerShell), an exploit PoC or asks for a code analysis.
-- "autonomous_mission": if the request asks to run a full scan, find vulnerabilities, audit or exploit a specific target/IP on the network.
+- "autonomous_mission": if the request asks to run a full scan, find vulnerabilities, audit or exploit a specific target/IP on the network, or to run on the whole authorized scope (scope / perimeter, even with no IP given).
 - "general_response": if it is a general question, a greeting or administration with no direct technical link.
 
 Answer with only one of these four exact words: "delegate_pirate", "delegate_analyst", "autonomous_mission" or "general_response".
@@ -448,9 +471,12 @@ def route_after_enter(state: MissionState) -> Literal["recon", "finish"]:
 
 
 # --- 4. MISSION HELPERS (pure, testable without an LLM) --------------------- #
-def _requires_satisfied(world: WorldModel, host: str, service: str, requires: set) -> bool:
+def _requires_satisfied(world: WorldModel, host: str, service: str, requires: set,
+                        port: int = 0) -> bool:
     """True if the world model satisfies a technique's prerequisites."""
     for req in requires:
+        if req == "vector" and not world.vectors_for(host, service, port):
+            return False
         if req == "credential" and not world.creds_applicable(service):
             return False
         if req == "session" and not any(
@@ -470,9 +496,12 @@ def authorize_sessions(world: WorldModel, host: str) -> int:
     return n
 
 
-def _task_inputs_fp(world: WorldModel, service: str, requires: set) -> str:
+def _task_inputs_fp(world: WorldModel, service: str, requires: set,
+                    vector: Vector | None = None) -> str:
     """Fingerprint of the inputs used for a technique (e.g. the chosen cred).
     Lets the ledger tell an attempt without a cred from an attempt with one."""
+    if "vector" in requires and vector is not None:
+        return inputs_fingerprint({"vector": f"{vector.path}|{vector.param}|{vector.method}"})
     if "credential" in requires:
         creds = world.creds_applicable(service)
         if creds:
@@ -494,7 +523,25 @@ def plan_tasks(world: WorldModel, catalog: list) -> List[Dict[str, Any]]:
             if not service:
                 continue
             for tech in techniques_for(catalog, service):
-                if not _requires_satisfied(world, host.ip, service, tech.requires):
+                if not _requires_satisfied(world, host.ip, service, tech.requires,
+                                           port=svc.port):
+                    continue
+                if "vector" in tech.requires:
+                    # One task per vector, on the vector's own port (never across ports).
+                    for v in world.vectors_for(host.ip, service, svc.port):
+                        vfp = _task_inputs_fp(world, service, tech.requires, v)
+                        if world.is_tried(host.ip, service, tech.id, vfp, port=v.port):
+                            continue
+                        tasks.append({
+                            "host": host.ip,
+                            "service": service,
+                            "technique_id": tech.id,
+                            "domain": tech.domain,
+                            "inputs_fp": vfp,
+                            "port": v.port,
+                            "context": {"path": v.path, "param": v.param,
+                                        "method": v.method},
+                        })
                     continue
                 fp = _task_inputs_fp(world, service, tech.requires)
                 if world.is_tried(host.ip, service, tech.id, fp, port=svc.port):
@@ -684,6 +731,491 @@ def _port_open(host: str, port: int, timeout: float = 3) -> bool:
         return False
 
 
+# Host discovery ("sweep") before the port scan, in two passes: (1) ICMP, TCP on a wide
+# port list and UDP requests, all in parallel (a TCP refusal = RST also proves the host
+# exists); (2) nmap raw-packet discovery on the hosts still silent. Only live hosts are
+# port-scanned, so the full-range escalation never runs on the empty addresses of a large
+# scope. Limit: a host silent to every technique is missed — unless the operator names it
+# as the target (or uses -Pn).
+def _host_answers(host: str, port: int, timeout: float = 1.0) -> bool:
+    """True if the host answers on this TCP port: connected (open) or refused (closed)."""
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except ConnectionRefusedError:
+        return True
+    except OSError:
+        return False
+
+
+# Multi-technique discovery probes: wider TCP port list, ICMP echo, and UDP requests that
+# elicit a reply (or an ICMP port-unreachable, which also proves the host is up).
+DISCOVERY_TCP_PORTS = [21, 22, 23, 25, 53, 80, 81, 88, 110, 111, 113, 135, 139, 143, 389,
+                       443, 445, 465, 587, 993, 995, 1723, 3306, 3389, 5900, 5985, 8000,
+                       8080, 8443, 8888]
+
+
+def _ike_sa_init() -> bytes:
+    """IKEv2 IKE_SA_INIT: AES-CBC-256 / HMAC-SHA2-256 / DH group 14, 256-byte KE, 32-byte nonce."""
+    def transform(last, ttype, tid, attr=b""):
+        return struct.pack("!BBHBBH", 0 if last else 3, 0, 8 + len(attr), ttype, 0, tid) + attr
+    transforms = (transform(False, 1, 12, struct.pack("!HH", 0x800E, 256))   # ENCR AES-CBC, 256-bit
+                  + transform(False, 3, 12)                                  # INTEG HMAC-SHA2-256-128
+                  + transform(False, 2, 5)                                   # PRF HMAC-SHA2-256
+                  + transform(True, 4, 14))                                  # DH group 14
+    proposal = struct.pack("!BBHBBBB", 0, 0, 8 + len(transforms), 1, 1, 0, 4) + transforms
+    sa = struct.pack("!BBH", 34, 0, 4 + len(proposal)) + proposal
+    ke = struct.pack("!BBHHH", 40, 0, 8 + 256, 14, 0) + bytes(range(256))
+    nonce = struct.pack("!BBH", 0, 0, 4 + 32) + bytes(range(32, 64))
+    body = sa + ke + nonce
+    header = (b"\x01\x02\x03\x04\x05\x06\x07\x08" + b"\x00" * 8
+              + struct.pack("!BBBBII", 33, 0x20, 34, 0x08, 0, 28 + len(body)))
+    return header + body
+
+
+def _snmp_get_sysdescr() -> bytes:
+    """SNMPv2c GetRequest for sysDescr.0, community "public"."""
+    varbind = b"\x30\x0c\x06\x08\x2b\x06\x01\x02\x01\x01\x01\x00\x05\x00"
+    pdu_body = b"\x02\x04\x00\x00\x00\x01" + b"\x02\x01\x00" + b"\x02\x01\x00" + b"\x30" + bytes([len(varbind)]) + varbind
+    body = b"\x02\x01\x01" + b"\x04\x06public" + b"\xa0" + bytes([len(pdu_body)]) + pdu_body
+    return b"\x30" + bytes([len(body)]) + body
+
+
+_DNS_ROOT_NS = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + b"\x00\x00\x02\x00\x01"
+_NTP_CLIENT = b"\x1b" + b"\x00" * 47
+_NBSTAT = (b"\x12\x34\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00" + b"\x20" + b"CK" + b"A" * 30
+           + b"\x00\x00\x21\x00\x01")
+
+UDP_DISCOVERY_PROBES = [
+    (500, _ike_sa_init()),
+    (4500, b"\x00\x00\x00\x00" + _ike_sa_init()),      # NAT-T: non-ESP marker prefix
+    (53, _DNS_ROOT_NS),
+    (123, _NTP_CLIENT),
+    (161, _snmp_get_sysdescr()),
+    (137, _NBSTAT),
+]
+
+
+def _udp_answers(host: str, port: int, payload: bytes, timeout: float = 1.0) -> bool:
+    """True if the host replies to the UDP datagram, or refuses it (ICMP port unreachable)."""
+    family = socket.AF_INET6 if ipaddress.ip_address(host).version == 6 else socket.AF_INET
+    try:
+        with socket.socket(family, socket.SOCK_DGRAM) as s:
+            s.settimeout(timeout)
+            s.connect((host, port))
+            s.send(payload)
+            s.recv(2048)
+            return True
+    except ConnectionRefusedError:
+        return True
+    except OSError:
+        return False
+
+
+def _icmp_answers(host: str, timeout: float = 1.0) -> bool:
+    """True if the host answers an ICMP echo request (unprivileged datagram ICMP socket)."""
+    v6 = ipaddress.ip_address(host).version == 6
+    family, proto = (socket.AF_INET6, socket.IPPROTO_ICMPV6) if v6 else (socket.AF_INET, socket.IPPROTO_ICMP)
+    # type, code, checksum, id, seq: the kernel sets the id and the checksum
+    echo = struct.pack("!BBHHH", 128 if v6 else 8, 0, 0, 0, 1) + b"piratecrew"
+    try:
+        with socket.socket(family, socket.SOCK_DGRAM, proto) as s:
+            s.settimeout(timeout)
+            s.connect((host, 0))
+            s.send(echo)
+            return s.recv(1024)[0] == (129 if v6 else 0)
+    except OSError:
+        return False
+
+
+def _icmp_available() -> bool:
+    """True if this process may open an unprivileged ICMP datagram socket."""
+    try:
+        socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_ICMP).close()
+        return True
+    except OSError:
+        return False
+
+
+def _discovery_workers() -> int:
+    """Probe threads, bounded by the soft file-descriptor limit (one socket per probe)."""
+    if resource is None:
+        return 512
+    soft = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+    if soft == resource.RLIM_INFINITY:
+        return 512
+    return min(512, max(16, soft // 2))
+
+
+def probe_live_hosts(hosts, tcp_ports, tcp, udp, icmp=None, udp_probes=None,
+                     workers=None) -> dict[str, str]:
+    """Pass 1 of host discovery: every (host, probe) pair in parallel. `tcp(host, port)`,
+    `udp(host, port, payload)` and `icmp(host)` return True on an answer (`icmp=None`:
+    ICMP off). Returns {host: technique} in the order of `hosts`, technique being "icmp",
+    "tcp/<port>" or "udp/<port>"; the first answer sets it."""
+    if udp_probes is None:
+        udp_probes = UDP_DISCOVERY_PROBES
+    probes = []
+    for h in hosts:
+        if icmp is not None:
+            probes.append((h, "icmp", lambda h=h: icmp(h)))
+        probes += [(h, f"tcp/{p}", lambda h=h, p=p: tcp(h, p)) for p in tcp_ports]
+        probes += [(h, f"udp/{p}", lambda h=h, p=p, d=d: udp(h, p, d)) for p, d in udp_probes]
+    if not probes:
+        return {}
+    found: dict[str, str] = {}
+    lock = threading.Lock()
+
+    def run(probe):
+        host, technique, send = probe
+        with lock:
+            if host in found:
+                return
+        if send():
+            with lock:
+                found.setdefault(host, technique)
+
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=min(workers or _discovery_workers(), len(probes))) as pool:
+        list(pool.map(run, probes))
+    return {h: found[h] for h in hosts if h in found}
+
+
+NMAP_DISCOVERY_TIMEOUT = 180
+_NMAP_UP_LINE = re.compile(r"^Host: (\S+) .*Status: Up", re.MULTILINE)
+
+
+def nmap_discovery_argv(hosts: list[str], tcp_ports: list[int]) -> list[str]:
+    """argv of the pass-2 `nmap -sn` (raw probes, greppable output on stdout)."""
+    return ["nmap", "-sn", "-n", "--privileged", "-T4", "--max-retries", "1",
+            "-PE", "-PP", "-PM",
+            "-PS" + ",".join(str(p) for p in tcp_ports), "-PA80,443",
+            "-PU" + ",".join(str(p) for p, _ in UDP_DISCOVERY_PROBES),
+            "-PY80", "-PO1,2,4,47,50", "-oG", "-", *hosts]
+
+
+def parse_nmap_up(output: str, candidates: list[str]) -> set[str] | None:
+    """Candidate hosts reported Up by `nmap -oG -`; None if the output is unreadable
+    (no `# Nmap done` trailer: timeout or error). A scan with every host down is readable."""
+    if "# Nmap done" not in output:
+        return None
+    wanted = set(candidates)
+    return {m.group(1) for m in _NMAP_UP_LINE.finditer(output) if m.group(1) in wanted}
+
+
+def _is_ipv4(value: str) -> bool:
+    try:
+        return ipaddress.ip_address(value).version == 4
+    except ValueError:
+        return False
+
+
+def nmap_discover(hosts, tcp_ports, run=None, which=shutil.which) -> tuple[set[str], str | None]:
+    """Pass 2 of host discovery: `nmap -sn` on the silent hosts, run inside the network
+    perimeter. Returns (alive, reason the pass was skipped or None)."""
+    targets = [h for h in hosts if _is_ipv4(h)]
+    if not targets:
+        return set(), "IPv6 only — the network perimeter is IPv4"
+    if not which("nmap"):
+        return set(), "nmap not installed"
+    if run is None:
+        run = offense.netns.run_isolated
+    try:
+        out = run(nmap_discovery_argv(targets, tcp_ports), timeout=NMAP_DISCOVERY_TIMEOUT)
+    except offense.netns.NetnsError as exc:
+        return set(), f"network perimeter unavailable ({exc})"
+    if "raw socket" in out or "requires root privileges" in out:
+        return set(), "nmap could not open raw sockets"
+    up = parse_nmap_up(out, targets)
+    if up is None:
+        return set(), "nmap output unreadable (timeout or error)"
+    return up, None
+
+
+def _tls_http_probe(host: str, port: int, timeout: float = 3.0) -> tuple[bool, bool]:
+    """(tls, http): does the port complete a TLS handshake, and answer HTTP over it?"""
+    try:
+        raw = socket.create_connection((host, port), timeout)
+    except OSError:
+        return False, False
+    with raw:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        try:
+            tls = ctx.wrap_socket(raw, server_hostname=None)
+        except OSError:                      # includes ssl.SSLError
+            return False, False
+        with tls:
+            try:
+                tls.sendall(b"GET / HTTP/1.0\r\n\r\n")
+                return True, tls.recv(16).startswith(b"HTTP/")
+            except OSError:
+                return True, False
+
+
+_SERVICE_ALIASES = {"ssl|http": "https", "ssl/http": "https", "https": "https",
+                    "microsoft-ds": "smb", "ms-wbt-server": "rdp"}
+
+
+def normalize_service_name(name: str) -> str:
+    """Canonical lowercase service name; "" when nmap could not identify it."""
+    low = (name or "").strip().lower()
+    if low in _SERVICE_ALIASES:
+        return _SERVICE_ALIASES[low]
+    if low in ("", "unknown", "tcpwrapped"):
+        return ""
+    return re.sub(r"[^a-z0-9-]+", "-", low).strip("-")
+
+
+NMAP_SV_TIMEOUT = 180
+_NMAP_SV_HOST_LINE = re.compile(r"^Host: (\S+) .*Ports: (.*)$", re.MULTILINE)
+_NMAP_SV_PORT = re.compile(r"(\d+)/([^/]*)/([^/]*)/([^/]*)/([^/]*)/([^/]*)/([^/]*)/")
+
+
+def nmap_sv_argv(hosts: list[str], ports: list[int]) -> list[str]:
+    """argv of the `nmap -sV` identification pass (greppable output on stdout)."""
+    return ["nmap", "-sV", "-Pn", "-n", "-p", ",".join(str(p) for p in sorted(set(ports))),
+            "-oG", "-", *hosts]
+
+
+def parse_nmap_sv(output: str, wanted: set[tuple[str, int]]) -> dict[tuple[str, int], tuple[str, str]] | None:
+    """Raw (service, version) of the wanted pairs found open in `nmap -sV -oG -`;
+    None if the output is unreadable (no `# Nmap done` trailer: timeout or error)."""
+    if "# Nmap done" not in output:
+        return None
+    found = {}
+    for host in _NMAP_SV_HOST_LINE.finditer(output):
+        for entry in _NMAP_SV_PORT.finditer(host.group(2)):
+            port, state, _proto, _owner, service, _rpc, version = entry.groups()
+            if state == "open" and (host.group(1), int(port)) in wanted:
+                found[(host.group(1), int(port))] = (service, version)
+    return found
+
+
+def nmap_identify(pairs, run=None, which=shutil.which):
+    """One `nmap -sV` call, inside the network perimeter, over (host, port) pairs.
+    Returns ({pair: (service, version)}, reason the pass was skipped or None)."""
+    pairs = [(h, p) for h, p in pairs if _is_ipv4(h)]
+    if not pairs:
+        return {}, "IPv6 only — the network perimeter is IPv4"
+    if not which("nmap"):
+        return {}, "nmap not installed"
+    if run is None:
+        run = offense.netns.run_isolated
+    hosts = list(dict.fromkeys(h for h, _ in pairs))
+    try:
+        out = run(nmap_sv_argv(hosts, [p for _, p in pairs]), timeout=NMAP_SV_TIMEOUT)
+    except offense.netns.NetnsError as exc:
+        return {}, f"network perimeter unavailable ({exc})"
+    except OSError as exc:          # e.g. E2BIG on a huge -p list: never escape node_recon
+        return {}, f"nmap could not start ({exc})"
+    found = parse_nmap_sv(out, set(pairs))
+    if found is None:
+        return {}, "nmap output unreadable (timeout or error)"
+    return found, None
+
+
+TLS_PROBE_WORKERS = 32
+# Ports identified per mission: each unidentified port costs one LLM author call.
+_MAX_IDENTIFY_PORTS = 32
+
+
+def identify_services(world: WorldModel, tls_probe=None, nmap_id=None) -> list[tuple[str, int, str, str]]:
+    """Name the unnamed TCP services of in-scope hosts: TLS+HTTP probe, then one nmap -sV
+    call for the rest, then a replaceable fallback name. Once per (host, port).
+    Returns (host, port, name, via) with via in "tls", "nmap", "fallback"."""
+    from concurrent.futures import ThreadPoolExecutor
+    tls_probe = tls_probe or _tls_http_probe       # resolved at call time (test doubles)
+    nmap_id = nmap_id or nmap_identify
+    identified = {(e.get("host"), e.get("port")) for e in world.evidence if e.get("kind") == "identify"}
+    capped = {(e.get("host"), e.get("port")) for e in world.evidence if e.get("kind") == "identify_capped"}
+    # IP literals of the CURRENT scope only (same gate as pn_candidates): a name would be
+    # re-resolved by the probe, and an in_scope flag may predate the scope of start_mission.
+    eligible = [(h.ip, s.port) for h in world.in_scope_hosts()
+                if _is_ip_literal(h.ip) and _scope_host_address(world.scope, h.ip)
+                for s in h.services
+                if s.proto == "tcp" and not s.name
+                and (h.ip, s.port) not in identified and (h.ip, s.port) not in capped]
+    budget = max(0, _MAX_IDENTIFY_PORTS - len(identified))
+    targets, over = eligible[:budget], eligible[budget:]
+    if over:
+        listed = ", ".join(f"{h}:{p}" for h, p in over)
+        print(f"[MISSION] Identification cap ({_MAX_IDENTIFY_PORTS}) reached: {len(over)} "
+              f"unnamed service(s) left unidentified: {listed}")
+        _audit_event("IDENTIFY_CAPPED", f"cap {_MAX_IDENTIFY_PORTS}: {listed}")
+        for h, p in over:
+            world.add_evidence({"kind": "identify_capped", "host": h, "port": p})
+    if not targets:
+        return []
+    print(f"[MISSION] Identifying {len(targets)} unnamed service(s)…")
+    with ThreadPoolExecutor(max_workers=min(TLS_PROBE_WORKERS, len(targets))) as pool:
+        probed = list(pool.map(lambda hp: tls_probe(*hp), targets))
+    tls_seen = {hp: tls for hp, (tls, _http) in zip(targets, probed)}
+    results: dict[tuple[str, int], tuple[str, str | None, str]] = {}
+    rest = []
+    for hp, (tls, http) in zip(targets, probed):
+        if tls and http:
+            results[hp] = ("https", None, "tls")
+        else:
+            rest.append(hp)
+    if rest:
+        print(f"[MISSION] nmap service identification on {len(rest)} port(s) — "
+              f"up to {NMAP_SV_TIMEOUT // 60} min.")
+    found, skip = nmap_id(rest) if rest else ({}, None)
+    if rest and skip:
+        print(f"[MISSION] Service identification via nmap skipped: {skip}.")
+        _audit_event("IDENTIFY_SKIP", f"nmap: {skip}")
+    for hp in rest:
+        raw, version = found.get(hp, ("", ""))
+        name = normalize_service_name(raw)
+        if name:
+            results[hp] = (name, (version or None) and version[:160], "nmap")
+            continue
+        if raw:
+            detail = raw
+        elif skip:
+            detail = f"skipped: {skip}"
+        else:
+            detail = "no answer"
+        note = f"unidentified (tls: {'yes' if tls_seen[hp] else 'no'}, nmap: {detail})"[:160]
+        results[hp] = ("ssl" if tls_seen[hp] else f"unknown-{hp[1]}", note, "fallback")
+    out = []
+    for (h, p) in targets:
+        name, version, via = results[(h, p)]
+        world.add_service(h, p, name=name, version=version)
+        world.add_evidence({"kind": "identify", "host": h, "port": p, "name": name, "via": via})
+        _audit_event("IDENTIFY", f"{h}:{p} → {name} (via {via})")
+        _vprint(f"identify {h}:{p} → {name} (via {via})")
+        out.append((h, p, name, via))
+    named = sum(1 for *_, via in out if via != "fallback")
+    print(f"[MISSION] Identification done: {named} named, {len(out) - named} handed to the LLM author.")
+    return out
+
+
+def explore_services(world: WorldModel, make_agent=None, log=None) -> list[tuple]:
+    """Explore the named in-scope services that have no vector yet: a web service is handed
+    to a domain agent that enumerates its surface and reports vectors through
+    report_finding(kind="vector"). Once per (host, port) per mission (traced in the
+    evidence); a non-web service is traced and announced as a no-op. Never raises: an agent
+    error is captured like in node_recon. Returns the (host, port, service) explored."""
+    log = log or _vprint
+    if make_agent is None:
+        from agents.dynamic_agent import build_task_agent as make_agent
+    explored = {(e.get("host"), e.get("port")) for e in world.evidence if e.get("kind") == "explore"}
+    targets = [(h.ip, s.port, s.name) for h in world.in_scope_hosts()
+               if _is_ip_literal(h.ip) and _scope_host_address(world.scope, h.ip)
+               for s in h.services
+               if s.proto == "tcp" and s.name and (h.ip, s.port) not in explored
+               and not world.vectors_for(h.ip, s.name, s.port)]
+    done: list[tuple] = []
+    for host, port, name in targets:
+        world.add_evidence({"kind": "explore", "host": host, "port": port, "service": name})
+        domain = SERVICE_DOMAIN.get(name)
+        if domain != "web":
+            log(f"explore {host}:{port}/{name}: no explorer for this service (skipped)")
+            continue
+        print(f"[MISSION] Exploring {host}:{port}/{name} for attack vectors…")
+        ctx = (f"OBJECTIVE: enumerate the surface of the web service {host}:{port} ({name}), "
+               f"WITHIN the scope. Use http_crawl on host '{host}', port {port}. For EACH injectable "
+               f"locus found, call report_finding(kind='vector', host='{host}', port={port}, "
+               f"service='{name}', ...) with a RELATIVE path (never a host) and a single param.")
+        query = (f"Explore {host}:{port} ({name}) and report each attack vector "
+                 f"through report_finding.")
+        try:
+            agent = make_agent(domain, world, ctx)
+            result = agent.invoke({"messages": [("user", query)]})
+            raw = result["messages"][-1].content
+        except Exception as exc:  # noqa: BLE001
+            raw = f"(explore error: {type(exc).__name__}: {exc})"
+        world.add_evidence({"phase": "explore", "target": f"{host}:{port}", "raw": raw})
+        _audit_event("EXPLORE", f"{host}:{port}/{name}: "
+                     f"{len(world.vectors_for(host, name, port))} vector(s)")
+        done.append((host, port, name))
+    return done
+
+
+# Port-scan record, kept in the mission evidence (persisted in world.json, filtered out
+# of the report): mode "sweep" (recon), "pn" (scan without discovery), "pn_skipped"
+# (suspect left out by the -Pn cap — recorded so it is announced once, never rescanned).
+def _mark_port_scanned(world: WorldModel, hosts: List[str], mode: str) -> None:
+    if hosts:
+        world.add_evidence({"kind": "portscan", "hosts": list(hosts), "mode": mode})
+
+
+def _port_scanned_hosts(world: WorldModel, modes: tuple | None = None) -> set:
+    """Hosts recorded as port-scanned (in any mode, or only in `modes`)."""
+    return {h for e in world.evidence
+            if e.get("kind") == "portscan" and (modes is None or e.get("mode") in modes)
+            for h in e.get("hosts", [])}
+
+
+def _is_ip_literal(value: str) -> bool:
+    try:
+        ipaddress.ip_address(value)
+        return True
+    except ValueError:
+        return False
+
+
+def _scope_host_address(scope, ip: str) -> bool:
+    """True if `ip` is a HOST address of the CURRENT scope, like `Scope.hosts()`: inside a
+    scope network, and not the network/broadcast address of a network that has more than
+    two addresses (a /32 entry is a host). IP literal only: no DNS."""
+    addr = ipaddress.ip_address(ip)
+    for net in scope.networks:
+        if addr.version != net.version or addr not in net:
+            continue
+        if net.num_addresses <= 2:
+            return True
+        if addr != net.network_address and not (net.version == 4 and addr == net.broadcast_address):
+            return True
+    return False
+
+
+def pn_candidates(world: WorldModel) -> List[str]:
+    """Hosts suspected alive, to port-scan without discovery (-Pn): in scope, known by
+    an IP literal (a name would be re-resolved), without any known service, and never
+    port-scanned. Only a mention (raw output, report_finding) puts such a host in the
+    world model. The scope is re-checked here — the probes have no other gate and an
+    `in_scope` flag may predate the scope re-applied by `start_mission`. World-model order."""
+    scanned = _port_scanned_hosts(world)
+    return [h.ip for h in world.in_scope_hosts()
+            if not h.services and h.ip not in scanned and _is_ip_literal(h.ip)
+            and _scope_host_address(world.scope, h.ip)]
+
+
+_MAX_PN_HOSTS = 8  # -Pn scans per mission (a truly silent host costs the full 1-65535 range)
+
+
+def pn_scan_suspects(world: WorldModel, probe, fingerprint=None, log=None,
+                     limit: int = _MAX_PN_HOSTS, ports=None, workers: int = 64,
+                     announce=None) -> tuple:
+    """Port-scan the suspects (`pn_candidates`) without discovery: `ports` (default: the
+    common ports), then the full range if nothing answers (`autonomous_discovery`). At
+    most `limit` hosts per mission, all cycles together; the suspects beyond it are
+    recorded "pn_skipped" so they are announced once and never rescanned. `announce(batch)`
+    is called BEFORE probing (a silent host costs minutes). Returns (scanned, skipped)."""
+    candidates = pn_candidates(world)
+    budget = max(0, limit - len(_port_scanned_hosts(world, ("pn",))))
+    batch, skipped = candidates[:budget], candidates[budget:]
+    if batch:
+        if announce is not None:
+            announce(batch)
+        autonomous_discovery(world, batch, ports or DEFAULT_RECON_PORTS, probe, fingerprint,
+                             log, default_workers=workers, full_workers=256)
+        _mark_port_scanned(world, batch, "pn")
+    _mark_port_scanned(world, skipped, "pn_skipped")
+    return batch, skipped
+
+
+def _pn_trigger(world: WorldModel, host: str) -> str:
+    """Why a host was suspected: "agent" (report_finding kind=suspect_host) or "mention"."""
+    flagged = any(e.get("kind") == "suspect_host" and e.get("host") == host
+                  for e in world.evidence)
+    return "agent" if flagged else "mention"
+
+
 def _http_name(host: str, port: int) -> str | None:
     """'http' if the port answers over HTTP (via the http_fingerprint tool), otherwise None."""
     from tools.registry import http_fingerprint
@@ -692,59 +1224,155 @@ def _http_name(host: str, port: int) -> str | None:
 
 
 # --- 5. AUTONOMOUS MISSION NODES (stateful loop) ---------------------------- #
+def _recon_ports(state: MissionState) -> tuple:
+    """Ports the operator's request asks for, shared by the recon and the -Pn scans:
+    (ports, workers, full). Full range on an explicit request ("tous les ports",
+    "scan complet", "-p-"), otherwise the common ports + the ports named in the request."""
+    question, target = state.get("question", "") or "", state.get("target", "") or ""
+    if wants_full_scan(question) or wants_full_scan(target):
+        # Full range: parallel probing + short timeout (otherwise thousands of
+        # filtered ports would drag the cycle out to the end of the timeouts).
+        return list(range(1, 65536)), 256, True
+    ports = sorted(set(DEFAULT_RECON_PORTS) | set(requested_ports(question))
+                   | set(requested_ports(target)))
+    return ports, 64, False
+
+
+_MAX_RECON_HOSTS = 256  # sweep cap per mission (a /16 would mean 65k hosts × the ports)
+_MAX_SILENT_IN_PROMPT = 32  # silent hosts listed to the whole-scope recon agent
+
+
 def node_recon(state: MissionState, config):
     from agents.dynamic_agent import build_task_agent
     thread_id = config["configurable"]["thread_id"]
     world = get_world(thread_id)
-    target = state.get("target") or "127.0.0.1"
-    print(f"\n[MISSION] Reconnaissance of {target} (cycle {state.get('cycle', 0)})...")
+    # Empty target = the whole scope (request with no IP): no implicit default host.
+    target = (state.get("target") or "").strip()
+    label = target or "whole scope"
+    print(f"\n[MISSION] Reconnaissance of {label} (cycle {state.get('cycle', 0)})...")
     # Deterministic multi-host / multi-port discovery (no LLM), bounded to the scope.
-    hosts = world.scope.hosts(max_hosts=256)
-    full = (wants_full_scan(state.get("question", "") or "")
-            or wants_full_scan(state.get("target", "") or ""))
-    if full:
-        # Full range: parallel probing + short timeout (otherwise thousands of
-        # filtered ports would drag the cycle out to the end of the timeouts).
-        ports = list(range(1, 65536))
-        workers = 256
-        ports_desc = "FULL RANGE 1-65535"
-    else:
-        ports = sorted(set(DEFAULT_RECON_PORTS)
-                       | set(requested_ports(state.get("question", "") or ""))
-                       | set(requested_ports(state.get("target", "") or "")))
-        workers = 64
-        ports_desc = ",".join(map(str, ports))
+    hosts = world.scope.hosts(max_hosts=_MAX_RECON_HOSTS + 1)
+    if len(hosts) > _MAX_RECON_HOSTS:
+        hosts = hosts[:_MAX_RECON_HOSTS]
+        print(f"[MISSION] Warning: the scope holds more than {_MAX_RECON_HOSTS} hosts — only the "
+              f"first {_MAX_RECON_HOSTS} ({hosts[0]} … {hosts[-1]}) are swept.")
+    # Host discovery first: only the hosts that answer get port-scanned.
+    candidates = hosts
+    tcp_ports = sorted(set(DISCOVERY_TCP_PORTS) | set(requested_ports(state.get("question") or ""))
+                       | set(requested_ports(target)))
+    icmp_on = _icmp_available()
+    if not icmp_on:
+        print("[MISSION] ICMP ping unavailable for this user (net.ipv4.ping_group_range) "
+              "— discovery goes on with TCP/UDP.")
+    found = probe_live_hosts(
+        candidates, tcp_ports,
+        tcp=lambda h, p: _host_answers(h, p, timeout=1.0),
+        udp=lambda h, p, d: _udp_answers(h, p, d, timeout=1.0),
+        icmp=(lambda h: _icmp_answers(h, timeout=1.0)) if icmp_on else None)
+    quiet = [h for h in candidates if h not in found]
+    if quiet:
+        print(f"[MISSION] nmap discovery pass on {len(quiet)} silent host(s) "
+              f"— up to {NMAP_DISCOVERY_TIMEOUT // 60} min.")
+        nmap_up, skip = nmap_discover(quiet, tcp_ports)
+        if skip:
+            print(f"[MISSION] nmap discovery pass skipped: {skip}.")
+            _audit_event("DISCOVERY_SKIP", f"nmap pass: {skip}")
+        for ip in nmap_up:
+            found[ip] = "nmap"
+    hosts = [h for h in candidates if h in found]
+    n_nmap = sum(1 for h in hosts if found[h] == "nmap")
+    n_probe = len(hosts) - n_nmap
+    for h in hosts:
+        _vprint(f"{h} alive ({found[h]})")
+    # Named by the operator: port-scanned even if silent, or beyond the sweep cap.
+    if (target and target not in hosts and _is_ip_literal(target)
+            and world.scope.contains(target)):
+        hosts.append(target)
+    swept = len(candidates)
+    print(f"[MISSION] Sweep: {n_probe + n_nmap}/{swept} host(s) answer "
+          f"(probes: {n_probe}, nmap: {n_nmap}).")
+    ports, workers, full = _recon_ports(state)
+    ports_desc = "FULL RANGE 1-65535" if full else ",".join(map(str, ports))
     _vprint(f"Scope: {len(hosts)} host(s) to probe → {hosts[:10]}{' …' if len(hosts) > 10 else ''}")
     _vprint(f"Ports probed ({len(ports)}, {workers} workers): {ports_desc}")
     # Self-escalating discovery (full range if the default ports come back empty).
     probe = lambda h, p: _port_open(h, p, timeout=1.0)  # noqa: E731
     autonomous_discovery(world, hosts, ports, probe, _http_name, log=_vprint,
                          default_workers=workers)
+    _mark_port_scanned(world, hosts, "sweep")
+    identify_services(world)
     _found = [f"{s.host}:{s.port}/{s.name or '?'}" for h in world.in_scope_hosts() for s in h.services]
     _vprint(f"In-scope services after discovery ({len(_found)}): {_found or 'NONE'}")
-    _audit_event("RECON", f"{target} cycle {state.get('cycle', 0)}: {len(ports)} port(s) probed, "
+    _audit_event("RECON", f"{label} cycle {state.get('cycle', 0)}: {n_probe + n_nmap}/{swept} host(s) "
+                 f"answering (probes: {n_probe}, nmap: {n_nmap}), {len(ports)} port(s) probed, "
                  f"{len(_found)} in-scope service(s): " + (", ".join(_found) if _found else "none"))
-    ctx = (f"OBJECTIVE: scout {target}. For EACH open service, call "
-           f"report_finding(kind='service', host='{target}', service=<name>, port=<port>).")
-    agent = build_task_agent("network", world, ctx)
     _ports_for_agent = ("the full range 1-65535" if full
                         else f"the common ports ({','.join(map(str, ports))})")
-    query = (f"Scan the target {target}. Use nmap_scan if available, otherwise tcp_port_check "
-             f"on {_ports_for_agent}. "
-             f"Report each open service through report_finding.")
-    try:
-        result = agent.invoke({"messages": [("user", query)]})
-        raw = result["messages"][-1].content
-    except Exception as exc:  # noqa: BLE001
-        raw = f"(recon error: {type(exc).__name__}: {exc})"
-    world.add_evidence({"phase": "recon", "target": target, "raw": raw})
+    live: List[str] = []
+
+    def _known_services(host_list) -> str:
+        entries = [f"{s.host}:{s.port}/{s.name or '?'}"
+                   for h in world.in_scope_hosts() if h.ip in host_list for s in h.services]
+        if not entries:
+            return ""
+        known = ", ".join(entries[:_MAX_SILENT_IN_PROMPT])
+        more = len(entries) - _MAX_SILENT_IN_PROMPT
+        if more > 0:
+            known += f" (+{more} more)"
+        return (f" Services already found open: {known}. "
+                f"Count them among the open services you report.")
+
+    if target:
+        ctx = (f"OBJECTIVE: scout {target}. For EACH open service, call "
+               f"report_finding(kind='service', host='{target}', service=<name>, port=<port>).")
+        ctx += _known_services([target])
+        query = (f"Scan the target {target}. Use nmap_scan if available, otherwise tcp_port_check "
+                 f"on {_ports_for_agent}. "
+                 f"Report each open service through report_finding.")
+    else:
+        # Whole scope: the agent deepens the hosts the sweep found alive. The sweep
+        # already covered every scope host; with nothing alive there is nothing to hand over.
+        live = [h.ip for h in world.in_scope_hosts() if h.services]
+        hosts_txt = ", ".join(live)
+        ctx = (f"OBJECTIVE: scout the in-scope hosts {hosts_txt}. For EACH open service, call "
+               f"report_finding(kind='service', host=<host IP>, service=<name>, port=<port>).")
+        ctx += _known_services(live)
+        silent = [h for h in candidates if h not in hosts]
+        if silent:
+            shown = ", ".join(silent[:_MAX_SILENT_IN_PROMPT])
+            more = len(silent) - _MAX_SILENT_IN_PROMPT
+            ctx += (f" In-scope hosts silent to the discovery sweep: {shown}"
+                    + (f" (+{more} more)" if more > 0 else "")
+                    + ". If you have reason to think one of them is alive, call "
+                      "report_finding(kind='suspect_host', host=<IP>, detail=<reason>).")
+        query = (f"Scan each of these in-scope hosts, one at a time: {hosts_txt}. Use nmap_scan "
+                 f"if available, otherwise tcp_port_check on {_ports_for_agent}. "
+                 f"Report each open service through report_finding, with its host.")
+    if target or live:
+        agent = build_task_agent("network", world, ctx)
+        try:
+            result = agent.invoke({"messages": [("user", query)]})
+            raw = result["messages"][-1].content
+        except Exception as exc:  # noqa: BLE001
+            raw = f"(recon error: {type(exc).__name__}: {exc})"
+    else:
+        raw = "(whole scope: no live host found by the sweep — recon agent not called)"
+        print("[MISSION] No live host found in the scope.")
+    world.add_evidence({"phase": "recon", "target": label, "raw": raw})
     # Fallback: infer services from the raw text if the agent did not report everything.
-    for svc in _parse_services(raw):
+    # Only with a single target: on the whole scope the raw text does not say which
+    # host a service belongs to, and report_finding already carries it.
+    for svc in (_parse_services(raw) if target else []):
         port = next((int(p) for p, s in PORT_TO_SERVICE.items() if s == svc), 0)
         world.add_service(target, port, name=svc)
+    explore_services(world)
     services = sorted({s.name for h in world.in_scope_hosts() for s in h.services if s.name})
     return {"recon_results": raw, "discovered_services": services,
             "max_cycles": state.get("max_cycles", 6)}
+
+
+def _service_has_vectors(world: WorldModel, host: str, service: str, port: int) -> bool:
+    return bool(world.vectors_for(host, service, port))
 
 
 def _dry_services(world: WorldModel, catalog, planned) -> List[str]:
@@ -759,6 +1387,10 @@ def _dry_services(world: WorldModel, catalog, planned) -> List[str]:
             if not name or name in planned_services or name in out:
                 continue
             techs = techniques_for(catalog, name)
+            if (_service_has_vectors(world, h.ip, name, svc.port)
+                    and not any("vector" in (t.requires or ()) for t in techs)):
+                out.append(name)   # vectors but no vector technique: hand to the author
+                continue
             if all(any(k[0] == h.ip and k[1] == name and k[2] == t.id and k[4] == svc.port
                        for k in world.technique_ledger) for t in techs):
                 out.append(name)
@@ -852,6 +1484,10 @@ def _author_context(world: WorldModel, service: str, extra: str = "") -> str:
     lines.append("Targeted service: " + ("; ".join(targets) if targets else service))
     if neighbors:
         lines.append("Other services on the host(s): " + ", ".join(sorted(neighbors)))
+    vkinds = sorted({v.vector_kind for v in world.vectors
+                     if v.service == service and v.vector_kind})
+    if vkinds:
+        lines.append("Vector kinds present on this service: " + ", ".join(vkinds))
     principals = [c.principal for c in world.creds_applicable(service)]
     lines.append("Available credentials (principals): "
                  + (", ".join(principals) if principals else "none"))
@@ -881,9 +1517,10 @@ def node_decide(state: MissionState, config):
             if _already_authored(world, svc):
                 continue
             world.add_evidence({"kind": "llm_author_attempt", "service": svc})
+            kw = {"vector_mode": True} if any(v.service == svc for v in world.vectors) else {}
             tech = offense.catalog_author.author_technique(
                 svc, _author_context(world, svc, extra=_rag_for_author(svc)),
-                lambda p: author_llm.invoke(p).content)
+                lambda p: author_llm.invoke(p).content, **kw)
             if tech:
                 _MISSION_CATALOG.setdefault(thread_id, []).append(tech)
                 try:
@@ -961,7 +1598,8 @@ def node_execute(state: MissionState, config):
             # Fail-visible refusal of a template with an unfillable placeholder (e.g. {share}
             # with no value): we do NOT execute a raw template (literal braces), we
             # report the missing input. The ledger marks it 'tried' (loop-safe).
-            _subs = _render_subs(task["host"], port, creds=creds)
+            _ctx = task.get("context") or None
+            _subs = _render_subs(task["host"], port, creds=creds, context=_ctx)
             _missing = sorted({f for f in _template_fields(tech.command_template) if f not in _subs})
             if _missing:
                 detail = f"Required input(s) not available: {', '.join(_missing)}"
@@ -971,7 +1609,8 @@ def node_execute(state: MissionState, config):
                                 "port": port, "inputs_fp": inputs_fp,
                                 "status": "blocked_missing_input", "detail": detail})
                 continue
-            rendered = _render_template(tech.command_template, task["host"], port, creds=creds)
+            rendered = _render_template(tech.command_template, task["host"], port, creds=creds,
+                                        context=_ctx)
             status, raw = offense.executor.execute_command(rendered, timeout=120)
             world.add_evidence({"phase": "execute", "technique": tech.id, "host": task["host"],
                                 "raw": raw, "rendered": rendered})
@@ -1049,10 +1688,38 @@ def node_integrate(state: MissionState, config):
         added += reconcile_evidence(world, report.get("detail", ""))
         if report.get("tool_output"):
             added += reconcile_evidence(world, report["tool_output"])
+    # Hosts skipped by the sweep but now suspected alive (mentioned, or flagged by an
+    # agent): port scan without discovery (-Pn), so the routing below sees their services.
+    pn_ports, pn_workers, _ = _recon_ports(state)
+
+    def _announce_pn(batch):
+        # Worst case: every host silent → requested ports, then the full range (1 s timeout).
+        probes = len(pn_ports) + (65535 if len(pn_ports) < 65535 else 0)
+        minutes = max(1, round(len(batch) * probes / 256 / 60))
+        tagged = ", ".join(f"{h} ({_pn_trigger(world, h)})" for h in batch)
+        print(f"[MISSION] -Pn scan of {len(batch)} host(s) suspected alive: {tagged} — "
+              f"up to ~{minutes} min if they stay silent.")
+
+    pn_scanned, pn_skipped = pn_scan_suspects(
+        world, lambda h, p: _port_open(h, p, timeout=1.0), _http_name, log=_vprint,
+        ports=pn_ports, workers=pn_workers, announce=_announce_pn)
+    pn_services = sum(len(world.hosts[h].services) for h in pn_scanned)
+    if pn_scanned:
+        tagged = ", ".join(f"{h} ({_pn_trigger(world, h)})" for h in pn_scanned)
+        print(f"[MISSION] -Pn scan done: {pn_services} service(s) found.")
+        _audit_event("PN_SCAN", f"{tagged}: {pn_services} service(s) found")
+    if pn_skipped:
+        print(f"[MISSION] -Pn cap ({_MAX_PN_HOSTS}) reached: {len(pn_skipped)} suspected host(s) "
+              f"not scanned: {', '.join(pn_skipped)}")
+        _audit_event("PN_SKIPPED", f"cap {_MAX_PN_HOSTS}: {', '.join(pn_skipped)}")
+    identify_services(world)
+    explore_services(world)
     cycle = state.get("cycle", 0) + 1
     summary = (f"Mission (cycle {cycle}): {len(world.in_scope_hosts())} in-scope host(s), "
                f"{len(world.credentials)} credential(s), {len(world.sessions)} session(s), "
                f"{len(world.loot)} loot item(s). +{added} finding(s) recovered from raw text this cycle.")
+    if pn_scanned:
+        summary += f"\n-Pn: {len(pn_scanned)} suspected host(s) scanned, {pn_services} service(s) found."
     # "Missing tool" escalation (Option Y): lists the binaries to install.
     missing = sorted({r.get("tool", "") for r in reports
                       if r.get("status") == "blocked_missing_tool" and r.get("tool")})
@@ -1237,15 +1904,12 @@ if __name__ == "__main__":
                     print(f"[PROMOTE] failed ({type(exc).__name__}) — nothing was added.")
                 continue
 
-            # Target = first IP mentioned in the request, otherwise 127.0.0.1.
-            _ipm = re.search(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", user_input)
-
             _resume = False
             if _parts[0] == "authorize":
-                if not _ipm:
+                _host = target_from_request(user_input)
+                if not _host:
                     print("[AUTHORIZE] usage: authorize <host (IPv4)>")
                     continue
-                _host = _ipm.group(0)
                 new_id = (resume_with_authorization(_last_mission_id, _host, _last_target)
                           if _last_mission_id else None)
                 if not new_id:
@@ -1257,9 +1921,10 @@ if __name__ == "__main__":
                 user_input = _question
                 _resume = True
             else:
-                target = _ipm.group(0) if _ipm else "127.0.0.1"
+                # First IP of the request, otherwise "" = the whole scope.
+                target = target_from_request(user_input)
                 # Mission identity: one mission_id per run = thread_id.
-                mission_id = mission_io.new_mission_id(target)
+                mission_id = mission_io.new_mission_id(target or "scope")
             config = {"configurable": {"thread_id": mission_id}}
 
             initial_state = {
