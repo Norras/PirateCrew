@@ -14,6 +14,7 @@ from catalog.loader import Technique, _technique_from_dict
 from offense.guardrails import (GuardrailError, _host_candidates, _host_kind,
                                  destructive_match, host_literals,
                                  shell_metachar, tokenize_argv)
+from offense.toolinstall import valid_tool_name
 from state.mission_io import mission_dir
 
 
@@ -117,9 +118,15 @@ def _well_typed(d: dict) -> bool:
 
 
 def author_technique(service: str, context: str, llm_invoke,
-                     vector_mode: bool = False) -> Technique | None:
+                     vector_mode: bool = False, on_reject=None) -> Technique | None:
     """Technique tagged `llm`, or None if unreadable / badly typed / template refused.
-    Never raises: a failed LLM call or an unexpected response yields None."""
+    Never raises: a failed LLM call or an unexpected response yields None.
+
+    `on_reject(tech_id, reason, template)`, when given, is called ONLY when a parsed,
+    well-typed proposal is turned down by a guardrail — so the caller can feed that
+    rejection back into the next attempt's context and the author stops resubmitting the
+    same refused template. Unreadable / ill-typed output triggers no callback (there is
+    no template to avoid)."""
     try:
         d = parse_technique(llm_invoke(build_author_prompt(service, context, vector_mode)))
     except Exception:  # noqa: BLE001 - API unavailable, response without .content...: no proposal
@@ -146,6 +153,8 @@ def author_technique(service: str, context: str, llm_invoke,
         reject = "vector technique without {path}/{param} placeholder"
     elif host_literals(tpl):
         reject = f"literal host/IP forbidden: {', '.join(host_literals(tpl))}"
+    elif tech.tool and not valid_tool_name(tech.tool):
+        reject = f"invalid tool name (not a command token): {tech.tool!r}"
     else:
         glued = _materialized_host_literals(tpl)
         if glued:                                     # {target}.evil.com → host forged at render time
@@ -157,6 +166,11 @@ def author_technique(service: str, context: str, llm_invoke,
             _audit("LLM_TECH_REJECTED", f"{tech.id}: {reject}: {tpl}")
         except Exception:
             pass
+        if on_reject is not None:
+            try:
+                on_reject(tech.id, reject, tpl)
+            except Exception:  # noqa: BLE001 - feedback is best-effort, never blocks
+                pass
         return None
     if vector_mode:                                   # the vector is the prerequisite, whatever the LLM said
         tech.requires = {"vector"}

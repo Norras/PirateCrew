@@ -1,3 +1,5 @@
+import pytest
+
 from scope import Scope
 from state.world_model import WorldModel
 from catalog import load_catalog, technique_by_id
@@ -56,6 +58,41 @@ def test_author_context_truncates_long_outputs():
     ctx = _author_context(w, "smb")
     assert "failed failed" in ctx      # start of the excerpt is present
     assert ctx.count("failed") < 60    # truncated (not all 1000 occurrences)
+
+
+def test_author_context_keeps_the_error_printed_after_a_long_banner():
+    # A tool prints its banner first and its error last. The author must see the error:
+    # with the head alone, a "file not found" failure looked like a normal run.
+    from orchestrator import _author_context
+    w = WorldModel(scope=Scope.from_lines(["10.0.0.0/24"]))
+    w.add_service("10.0.0.5", 445, name="smb")
+    w.mark_technique("10.0.0.5", "smb", "t", status="tried", port=445)
+    raw = ("TOOL v1.0 starting\n" + "banner line\n" * 100
+           + "[ERROR] File for logins not found: /nonexistent/users.txt\n")
+    w.add_evidence({"phase": "execute", "technique": "t", "host": "10.0.0.5", "raw": raw})
+    ctx = _author_context(w, "smb")
+    assert "TOOL v1.0 starting" in ctx                                  # start of the output kept
+    assert "File for logins not found: /nonexistent/users.txt" in ctx   # ...and its end
+    assert ctx.count("banner line") < 40                                # middle dropped (100 lines)
+
+
+@pytest.mark.parametrize("evidence, want", [
+    ({"kind": "missing_input", "fields": "user"},
+     "not executed: required input(s) not available: user"),
+    ({"kind": "tool_request", "tool": "some-scanner"},
+     "not executed: required tool missing: some-scanner"),
+])
+def test_author_context_says_why_a_technique_was_not_executed(evidence, want):
+    # Blocked before execution (unfillable placeholder, missing tool): nothing ran, so
+    # there is no output — the author is told the reason instead of "(no output captured)".
+    from orchestrator import _author_context
+    w = WorldModel(scope=Scope.from_lines(["10.0.0.0/24"]))
+    w.add_service("10.0.0.5", 445, name="smb")
+    w.mark_technique("10.0.0.5", "smb", "t", status="tried", port=445)
+    w.add_evidence({"technique": "t", "host": "10.0.0.5", **evidence})
+    ctx = _author_context(w, "smb")
+    assert want in ctx
+    assert "(no output captured)" not in ctx
 
 
 def test_author_context_masks_high_entropy_unknown_hash():
@@ -130,9 +167,35 @@ def test_node_decide_passes_the_rag_to_the_author(monkeypatch, tmp_path):
     monkeypatch.setattr(o, "_rag_for_author", lambda svc, search=None: f"NOTE-RAG-{svc}")
     seen = []
     monkeypatch.setattr(author, "author_technique",
-                        lambda svc, ctx, invoke: seen.append((svc, ctx)) or None)
+                        lambda svc, ctx, invoke, **kw: seen.append((svc, ctx)) or None)
     o.node_decide({"discovered_services": []}, {"configurable": {"thread_id": "t-rag"}})
     assert seen and seen[0][0] == "postgresql" and "NOTE-RAG-postgresql" in seen[0][1]
+
+
+def test_node_decide_feeds_guardrail_rejections_back_to_the_author(monkeypatch):
+    # Turn 1: the author's proposal is rejected by the guardrails. Turn 2: the author's
+    # context names that rejection (id + reason), so it does not resubmit it as is.
+    import orchestrator as o
+    import offense.catalog_author as author
+    w = WorldModel(scope=Scope.from_lines(["10.0.0.0/24"]))
+    w.add_service("10.0.0.5", 5432, name="postgresql")               # no builtin
+    monkeypatch.setattr(o, "get_world", lambda tid: w)
+    monkeypatch.setattr(o, "_rag_for_author", lambda svc, search=None: "")
+    contexts = []
+
+    def fake_author(svc, ctx, invoke, **kw):
+        contexts.append(ctx)
+        if len(contexts) == 1:
+            kw["on_reject"]("pg.bad", "shell metacharacter or destructive action",
+                            "psql -h {target} ; rm -rf /")
+        return None
+    monkeypatch.setattr(author, "author_technique", fake_author)
+    cfg = {"configurable": {"thread_id": "t-rej"}}
+    o.node_decide({"discovered_services": []}, cfg)
+    o.node_decide({"discovered_services": []}, cfg)
+    assert "pg.bad" not in contexts[0]                                 # nothing rejected yet
+    assert "pg.bad" in contexts[1] and "shell metacharacter" in contexts[1]
+    assert "psql -h {target} ; rm -rf /" in contexts[1]                 # what to fix, verbatim
 
 
 def test_node_execute_audits_each_technique(monkeypatch):
@@ -1026,7 +1089,7 @@ def test_author_retries_a_dry_service_up_to_the_cap(monkeypatch):
     monkeypatch.setattr(orch, "_rag_for_author", lambda svc, search=None: "")
     calls = []
     monkeypatch.setattr(author, "author_technique",
-                        lambda svc, ctx, invoke: calls.append(svc) or None)
+                        lambda svc, ctx, invoke, **kw: calls.append(svc) or None)
     _smb_exhausted("t_author_cap", monkeypatch)
     cfg = {"configurable": {"thread_id": "t_author_cap"}}
     for _ in range(3):                      # 3 decide cycles, cap = 2
@@ -1090,3 +1153,212 @@ def test_default_max_cycles_from_env(monkeypatch):
     assert orch._default_max_cycles() == 10
     monkeypatch.setenv("PIRATECREW_MAX_CYCLES", "0")     # < 1 -> défaut
     assert orch._default_max_cycles() == 10
+
+
+def test_blocked_tool_set_aside_only_when_uninstallable_or_declined(monkeypatch, tmp_path):
+    # A technique blocked on a missing tool is set aside (marked) ONLY when the tool
+    # cannot be auto-installed (invalid package name) or was refused/failed. A valid,
+    # not-yet-declined tool stays replannable (gate / install-then-relaunch).
+    import orchestrator as orch
+    from state import mission_io
+    monkeypatch.setattr(mission_io, "MISSIONS_ROOT", tmp_path)
+    _patch_fake_agent(monkeypatch)
+    wm = WorldModel(scope=Scope.from_lines(["127.0.0.1/32"]))
+    wm.add_service("127.0.0.1", 22, name="ssh")
+    wm.add_evidence({"kind": "tool_install_declined", "tool": "ncat"})   # (c) declined/failed
+    orch._MISSIONS["t_setaside"] = wm
+    cfg = {"configurable": {"thread_id": "t_setaside"}}
+    base = {"host": "127.0.0.1", "service": "ssh", "port": 22, "inputs_fp": ""}
+    reports = [
+        {"status": "blocked_missing_tool", "tool": "x (prose / y)", "technique": "t-prose", **base},
+        {"status": "blocked_missing_tool", "tool": "nmap", "technique": "t-valid", **base},
+        {"status": "blocked_missing_tool", "tool": "ncat", "technique": "t-declined", **base},
+    ]
+    orch.node_integrate({"execution_reports": reports, "cycle": 0}, cfg)
+    assert wm.is_tried("127.0.0.1", "ssh", "t-prose", "", 22) is True      # invalid pkg name -> set aside
+    assert wm.is_tried("127.0.0.1", "ssh", "t-valid", "", 22) is False     # valid + not declined -> replannable
+    assert wm.is_tried("127.0.0.1", "ssh", "t-declined", "", 22) is True   # declined/failed -> set aside
+
+
+def test_set_aside_tool_is_dropped_from_planning(monkeypatch, tmp_path):
+    # End-to-end: a set-aside technique disappears from plan_tasks the next cycle
+    # (breaks the livelock). inputs_fp/port are taken from plan_tasks so the ledger
+    # key matches exactly what node_execute would have produced.
+    import orchestrator as orch
+    from state import mission_io
+    from catalog.loader import Technique
+    monkeypatch.setattr(mission_io, "MISSIONS_ROOT", tmp_path)
+    _patch_fake_agent(monkeypatch)
+    tech = Technique(id="t-prose", name="n", domain="ssh", service="ssh", requires=set(),
+                     tool="x (prose / y)", command_template="nmap -p {port} {target}",
+                     success_signal="ok", provided_by="llm", opens_session=False)
+    wm = WorldModel(scope=Scope.from_lines(["127.0.0.1/32"]))
+    wm.add_service("127.0.0.1", 22, name="ssh")
+    orch._MISSIONS["t_drop"] = wm
+    cfg = {"configurable": {"thread_id": "t_drop"}}
+    planned = orch.plan_tasks(wm, [tech])
+    t = next(t for t in planned if t["technique_id"] == "t-prose")   # planned before set-aside
+    reports = [{"status": "blocked_missing_tool", "tool": "x (prose / y)", "technique": "t-prose",
+                "host": t["host"], "service": t["service"], "port": t["port"],
+                "inputs_fp": t["inputs_fp"]}]
+    orch.node_integrate({"execution_reports": reports, "cycle": 0}, cfg)
+    assert all(x["technique_id"] != "t-prose" for x in orch.plan_tasks(wm, [tech]))   # dropped after
+
+
+def test_missing_tool_hint_lists_only_installable_undeclined(monkeypatch, tmp_path):
+    # The "waiting for a missing tool" hint tells the operator to `apt install` + relaunch.
+    # It must list ONLY tools a relaunch would actually unblock: installable (valid package
+    # name) AND not already declined/failed. A set-aside tool (invalid package name, or
+    # declined) in that apt hint is a false instruction that spins the operator in circles.
+    import orchestrator as orch
+    from state import mission_io
+    monkeypatch.setattr(mission_io, "MISSIONS_ROOT", tmp_path)
+    _patch_fake_agent(monkeypatch)
+    wm = WorldModel(scope=Scope.from_lines(["127.0.0.1/32"]))
+    wm.add_service("127.0.0.1", 22, name="ssh")
+    wm.add_evidence({"kind": "tool_install_declined", "tool": "ncat"})
+    orch._MISSIONS["t_hint"] = wm
+    cfg = {"configurable": {"thread_id": "t_hint"}}
+    base = {"host": "127.0.0.1", "service": "ssh", "port": 22, "inputs_fp": ""}
+    reports = [
+        {"status": "blocked_missing_tool", "tool": "x (prose / y)", "technique": "t-prose", **base},
+        {"status": "blocked_missing_tool", "tool": "nmap", "technique": "t-valid", **base},
+        {"status": "blocked_missing_tool", "tool": "ncat", "technique": "t-declined", **base},
+    ]
+    final = orch.node_integrate({"execution_reports": reports, "cycle": 0}, cfg)["final_response"]
+    assert "sudo apt install -y nmap" in final     # installable + not declined -> actionable
+    assert "apt install -y ncat" not in final       # declined/failed -> not re-offered
+    assert "x (prose / y)" not in final              # invalid package name -> never offered
+
+
+# --- Livelock #2: decide and route must agree on "is there progress to make?" --- #
+# A technique that is planned but cannot run (missing tool, or a proposal awaiting the
+# operator) used to keep the plan non-empty, so decide never authored — while the route
+# kept answering "continue" for the author. See
+# docs/superpowers/specs/2026-11-24-livelock-outil-valide-manquant-diagnostic.md.
+
+def _absent_tool_technique():
+    from catalog.loader import Technique
+    # `ssh-user-enum`: a syntactically valid package name that is not installed.
+    return Technique(id="ssh.absent-tool", name="n", domain="recon", service="ssh",
+                     requires=set(), tool="ssh-user-enum",
+                     command_template="ssh-user-enum -p {port} {target}",
+                     success_signal="ok", provided_by="llm", opens_session=False)
+
+
+def _world_blocked_ssh_and_dry_service(thread_id):
+    """ssh has one (planned) technique; `jetdirect` has none: a dry, authorable service."""
+    import orchestrator as orch
+    wm = WorldModel(scope=Scope.from_lines(["127.0.0.1/32"]))
+    wm.add_service("127.0.0.1", 22, name="ssh")
+    wm.add_service("127.0.0.1", 9100, name="jetdirect")
+    orch._MISSIONS[thread_id] = wm
+    return wm
+
+
+@pytest.mark.parametrize("case, tool_present, propose_only, netns_missing, want_authored", [
+    ("planned technique blocked on a missing tool", False, False, False, ["jetdirect"]),
+    ("planned llm technique only proposed (propose-only)", True, True, False, ["jetdirect"]),
+    ("a runnable task remains: the author waits", True, False, False, []),
+    ("no network perimeter: nothing the author writes could run", False, False, True, []),
+])
+def test_decide_authors_when_no_planned_task_can_run(monkeypatch, case, tool_present,
+                                                    propose_only, netns_missing, want_authored):
+    import orchestrator as orch
+    import offense.catalog_author as author
+    monkeypatch.setattr(orch, "_CATALOG", [_absent_tool_technique()])
+    monkeypatch.setattr(orch.shutil, "which",
+                        lambda b: "/usr/bin/" + b if tool_present else None)
+    monkeypatch.setattr(orch, "_PROPOSE_ONLY", propose_only)
+    monkeypatch.setattr(orch, "_rag_for_author", lambda svc, search=None: "")
+    calls = []
+    monkeypatch.setattr(author, "author_technique",
+                        lambda svc, ctx, invoke, **kw: calls.append(svc) or None)
+    tid = f"t_decide_norun_{tool_present}_{propose_only}_{netns_missing}"
+    _world_blocked_ssh_and_dry_service(tid)
+    out = orch.node_decide({"discovered_services": [], "netns_missing": netns_missing},
+                           {"configurable": {"thread_id": tid}})
+    assert calls == want_authored, case
+    # the technique that cannot run stays planned (reported / replannable), authoring or not
+    assert [t["technique_id"] for t in out["planned"]] == ["ssh.absent-tool"], case
+
+
+def test_route_asks_to_install_before_handing_over_to_the_author(monkeypatch):
+    # Nothing runnable, an installable tool is pending AND a service is still authorable:
+    # the operator is asked first (the answer unblocks or sets aside the technique).
+    import orchestrator as orch
+    monkeypatch.setattr(orch, "_CATALOG", [_absent_tool_technique()])
+    monkeypatch.setattr(orch.shutil, "which", lambda b: None)
+    _world_blocked_ssh_and_dry_service("t_route_gate_first")
+    base = {"cycle": 5, "max_cycles": 10, "thread_id": "t_route_gate_first",
+            "pending_installs": ["ssh-user-enum"]}
+    monkeypatch.setattr(orch, "_INSTALL_GATE", True)
+    assert route_after_integrate(dict(base)) == "install_gate"
+    assert route_after_integrate({**base, "pending_installs": []}) == "continue"   # author's turn
+    monkeypatch.setattr(orch, "_INSTALL_GATE", False)
+    assert route_after_integrate(dict(base)) == "continue"      # non-interactive: author's turn
+
+
+def _run_authored_absent_tool_mission(monkeypatch, tmp_path, tid, gate):
+    """The 2026-11-24 run in miniature, on the REAL decide/execute/integrate/route/gate:
+    the author writes one ssh technique whose tool is a valid package name that is not
+    installed, and never manages to write anything for the other dry service."""
+    import orchestrator as orch
+    import offense.catalog_author as author
+    from state import mission_io
+    from langgraph.graph import StateGraph, START, END
+    from langgraph.checkpoint.memory import MemorySaver
+    monkeypatch.setattr(mission_io, "MISSIONS_ROOT", tmp_path)
+    monkeypatch.setattr(orch, "_CATALOG", [])
+    monkeypatch.setattr(orch.shutil, "which", lambda b: None)
+    monkeypatch.setattr(orch, "_INSTALL_GATE", gate)
+    monkeypatch.setattr(orch, "_rag_for_author", lambda svc, search=None: "")
+    monkeypatch.setenv("PIRATECREW_AUTHOR_TRIES", "2")
+    authored = []
+
+    def fake_author(svc, ctx, invoke, **kw):
+        authored.append(svc)
+        return _absent_tool_technique() if authored == ["ssh"] else None
+    monkeypatch.setattr(author, "author_technique", fake_author)
+    wm = _world_blocked_ssh_and_dry_service(tid)
+
+    g = StateGraph(orch.MissionState)
+    g.add_node("decide", orch.node_decide)
+    g.add_node("execute", orch.node_execute)
+    g.add_node("integrate", orch.node_integrate)
+    g.add_node("install_gate", orch.install_gate)
+    g.add_edge(START, "decide")
+    g.add_edge("decide", "execute")
+    g.add_edge("execute", "integrate")
+    g.add_conditional_edges("integrate", orch.route_after_integrate,
+                            {"continue": "decide", "finish": END, "install_gate": "install_gate"})
+    g.add_edge("install_gate", "decide")
+    app = g.compile(checkpointer=MemorySaver())
+
+    prompts = []
+    out = orch.drive_mission(
+        app.invoke, {"configurable": {"thread_id": tid}, "recursion_limit": 100},
+        {"cycle": 0, "thread_id": tid, "max_cycles": 10, "planned": [], "execution_reports": []},
+        prompt=lambda text: prompts.append(text) or "n",          # the operator declines
+        install=lambda pkg: {"status": "failed"})
+    return wm, out, prompts, authored
+
+
+def test_authored_absent_tool_no_longer_spins_to_the_cap_interactive(monkeypatch, tmp_path):
+    wm, out, prompts, authored = _run_authored_absent_tool_mission(
+        monkeypatch, tmp_path, "t_e2e_absent_gate_on", gate=True)
+    assert len(prompts) == 1 and "ssh-user-enum" in prompts[0]   # asked once, never re-asked
+    assert wm.is_tried("127.0.0.1", "ssh", "ssh.absent-tool", "", 22) is True   # declined -> set aside
+    assert authored.count("jetdirect") == 2                      # the author was not starved (cap = 2)
+    assert out["cycle"] < 10                                     # ended by exhaustion, not the cycle cap
+
+
+def test_authored_absent_tool_no_longer_spins_to_the_cap_non_interactive(monkeypatch, tmp_path):
+    wm, out, prompts, authored = _run_authored_absent_tool_mission(
+        monkeypatch, tmp_path, "t_e2e_absent_gate_off", gate=False)
+    assert prompts == []                                         # gate OFF: nobody is asked
+    assert authored.count("jetdirect") == 2                      # the author was not starved (cap = 2)
+    assert out["cycle"] < 10                                     # ended by exhaustion, not the cycle cap
+    # Option Y kept: not declined -> not set aside, still "install it then relaunch"
+    assert wm.is_tried("127.0.0.1", "ssh", "ssh.absent-tool", "", 22) is False
+    assert "sudo apt install -y ssh-user-enum" in out["final_response"]

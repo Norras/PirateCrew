@@ -1454,6 +1454,39 @@ def _authorable_services(world: WorldModel, catalog) -> List[str]:
     return [s for s in _dry_services(world, catalog, []) if _author_attempts(world, s) < _author_tries()]
 
 
+def _runnable_tasks(tasks, catalog, netns_missing: bool) -> List[Dict[str, Any]]:
+    """The planned tasks that would actually execute this cycle. A task stays planned
+    without being runnable when its tool is missing (Option Y escalation), when the
+    network perimeter is absent (operator/llm path), or in propose-only (an llm
+    technique is proposed, never executed)."""
+    runnable = []
+    for t in tasks:
+        tech = technique_by_id(catalog, t["technique_id"])
+        if not technique_available(tech):
+            continue
+        if netns_missing and tech.provided_by in ("operator", "llm"):
+            continue
+        if is_propose_only() and tech.provided_by == "llm":
+            continue
+        runnable.append(t)
+    return runnable
+
+
+def _author_turn(world: WorldModel, catalog, tasks, netns_missing: bool) -> List[str]:
+    """Services to hand to the LLM author NOW: the authorable ones, but only when no
+    planned task can run (otherwise the plan itself makes progress) and what the author
+    writes could run (network perimeter present).
+
+    ONE definition, shared by `node_decide` (which authors) and `route_after_integrate`
+    (which continues for it). When the two disagreed — decide waited for an EMPTY plan
+    while the route only looked at RUNNABLE tasks — a planned-but-blocked technique
+    starved the author and the route looped on a decide that did nothing, up to the
+    cycle cap."""
+    if netns_missing or _runnable_tasks(tasks, catalog, netns_missing):
+        return []
+    return _authorable_services(world, catalog)
+
+
 def _redact(text: str, secrets) -> str:
     """Mask (***) the known secrets AND high-entropy tokens (hash/key/
     token, even unknown ones) before the text goes to the LLM."""
@@ -1465,17 +1498,33 @@ def _redact(text: str, secrets) -> str:
 
 def _execute_excerpt(world: WorldModel, tech_id: str, host: str,
                      secrets=(), limit: int = 200) -> str:
-    """Excerpt of the last execution output for (tech_id, host), redacted
-    of known secrets THEN truncated (the order avoids any secret cut in half)."""
+    """What the author needs to know about the last attempt of (tech_id, host).
+
+    Executed: the HEAD and the TAIL of the output (a tool prints its banner first
+    and its error last — the head alone hid a "file not found" behind a normal-
+    looking banner), redacted of known secrets THEN truncated (the order avoids any
+    secret cut in half). Blocked before execution (unfillable placeholder, missing
+    tool, out-of-scope literal): the reason, so the author stops re-proposing the
+    same unusable template."""
     raw = ""
+    reason = ""
     for e in world.evidence:
-        if (e.get("phase") == "execute" and e.get("technique") == tech_id
-                and e.get("host") == host):
+        if e.get("technique") != tech_id or e.get("host") != host:
+            continue
+        if e.get("phase") == "execute":
             raw = e.get("raw", "") or ""
+        elif e.get("kind") == "missing_input":
+            reason = f"not executed: required input(s) not available: {e.get('fields', '')}"
+        elif e.get("kind") == "tool_request":
+            reason = f"not executed: required tool missing: {e.get('tool', '')}"
+        elif e.get("kind") == "out_of_scope":
+            reason = f"not executed: host(s) out of scope: {e.get('literals', '')}"
     if not raw:
-        return "(no output captured)"
+        return reason or "(no output captured)"
     cleaned = _redact(str(raw).replace("\n", " ").replace("\r", " "), secrets)
-    return cleaned[:limit]
+    if len(cleaned) <= 2 * limit:
+        return cleaned
+    return cleaned[:limit] + " […] " + cleaned[-limit:]
 
 
 _RAG_AUTHOR_K = 4
@@ -1546,6 +1595,12 @@ def _author_context(world: WorldModel, service: str, extra: str = "") -> str:
         lines.append("Already tried (DO NOT propose again):\n- " + "\n- ".join(tried))
     else:
         lines.append("No technique tried yet for this service.")
+    rejected = [f"{e.get('id', '?')} ({e.get('reason', '')}): {e.get('template', '')}"
+                for e in world.evidence
+                if e.get("kind") == "llm_tech_rejected" and e.get("service") == service]
+    if rejected:
+        lines.append("Proposals REJECTED by the guardrails (do NOT resubmit these "
+                     "templates; fix the reason):\n- " + "\n- ".join(rejected))
     if extra:
         lines.append("Knowledge (RAG: operator notes and already-promoted techniques, "
                      "to adapt — do not copy any literal value):\n" + extra)
@@ -1556,16 +1611,25 @@ def node_decide(state: MissionState, config):
     thread_id = config["configurable"]["thread_id"]
     world = get_world(thread_id)
     tasks = plan_tasks(world, _effective_catalog(thread_id))
-    if not tasks:
+    # The author takes over when nothing planned can RUN — not only on an empty plan: a
+    # technique blocked on a missing tool (or merely proposed) stays planned, and must not
+    # starve the other dry services. Same test as the route (see `_author_turn`).
+    to_author = _author_turn(world, _effective_catalog(thread_id), tasks,
+                             bool(state.get("netns_missing")))
+    if to_author:
         authored = False
-        for svc in _dry_services(world, _effective_catalog(thread_id), tasks):
-            if _author_attempts(world, svc) >= _author_tries():
-                continue
+        for svc in to_author:
             world.add_evidence({"kind": "llm_author_attempt", "service": svc})
             kw = {"vector_mode": True} if any(v.service == svc for v in world.vectors) else {}
+
+            def _record_reject(tid, reason, tpl, _svc=svc):
+                # Persisted so the author sees, on its next attempt for this service,
+                # which templates the guardrails refused and why (see _author_context).
+                world.add_evidence({"kind": "llm_tech_rejected", "service": _svc,
+                                    "id": tid, "reason": reason, "template": tpl})
             tech = offense.catalog_author.author_technique(
                 svc, _author_context(world, svc, extra=_rag_for_author(svc)),
-                lambda p: author_llm.invoke(p).content, **kw)
+                lambda p: author_llm.invoke(p).content, on_reject=_record_reject, **kw)
             if tech:
                 _MISSION_CATALOG.setdefault(thread_id, []).append(tech)
                 try:
@@ -1729,14 +1793,23 @@ def node_integrate(state: MissionState, config):
     thread_id = config["configurable"]["thread_id"]
     world = get_world(thread_id)
     reports = state.get("execution_reports", [])
-    # Only mark as "tried" what actually ran (done/error) or was blocked by a guardrail
-    # (avoids re-spinning). A
-    # technique blocked by a missing tool is not burned: it stays
-    # replannable after installation + relaunch (Option Y). Keyed by (inputs, port).
+    # Mark "tried" what ran (done/error) or was guardrail-blocked (avoids re-spinning).
+    # A technique blocked on a MISSING TOOL stays replannable (Option Y: install +
+    # relaunch) UNLESS the tool can't be auto-installed (invalid package name) or was
+    # refused/failed — then it is set aside for the run (`set_aside_tool`) so it stops
+    # spinning the loop to the cycle cap (A3). Keyed by (inputs, port).
+    declined = _declined_tools(world)
     for report in reports:
-        if report.get("status") in ("done", "error", "blocked_destructive",
-                                    "blocked_out_of_scope", "blocked_shell_meta",
-                                    "blocked_missing_input"):
+        status = report.get("status")
+        if status == "blocked_missing_tool":
+            tool = report.get("tool", "")
+            if (not offense.toolinstall.valid_package_name(tool)) or tool in declined:
+                world.mark_technique(report["host"], report["service"], report["technique"],
+                                     report.get("inputs_fp", ""), status="set_aside_tool",
+                                     port=int(report.get("port", 0) or 0))
+        elif status in ("done", "error", "blocked_destructive",
+                        "blocked_out_of_scope", "blocked_shell_meta",
+                        "blocked_missing_input"):
             world.mark_technique(report["host"], report["service"], report["technique"],
                                  report.get("inputs_fp", ""), status="tried",
                                  port=int(report.get("port", 0) or 0))
@@ -1782,9 +1855,16 @@ def node_integrate(state: MissionState, config):
                f"{len(world.loot)} loot item(s). +{added} finding(s) recovered from raw text this cycle.")
     if pn_scanned:
         summary += f"\n-Pn: {len(pn_scanned)} suspected host(s) scanned, {pn_services} service(s) found."
-    # "Missing tool" escalation (Option Y): lists the binaries to install.
-    missing = sorted({r.get("tool", "") for r in reports
-                      if r.get("status") == "blocked_missing_tool" and r.get("tool")})
+    # "Missing tool" escalation (Option Y): lists only the binaries a relaunch would
+    # actually unblock — installable (valid package name) AND not already declined/failed.
+    # A set-aside tool (invalid package name, or declined) is NOT offered here: its
+    # technique is already marked `set_aside_tool` above, so "`apt install` + relaunch"
+    # would be a false instruction (apt can't install it, or the operator already refused).
+    missing = sorted({t for r in reports
+                      if r.get("status") == "blocked_missing_tool"
+                      and (t := r.get("tool", ""))
+                      and offense.toolinstall.valid_package_name(t)
+                      and t not in declined})
     if missing:
         hints = " ; ".join(f"{t} (`sudo apt install -y {t}`)" for t in missing)
         summary += ("\n⚠ Techniques waiting for a missing tool: " + hints +
@@ -1843,26 +1923,20 @@ def route_after_integrate(state: MissionState) -> Literal["continue", "finish", 
         # Same without the network perimeter: operator/llm techniques are not runnable.
         cat = _effective_catalog(thread_id)
         netns_missing = bool(state.get("netns_missing"))
-        runnable = []
-        for t in plan_tasks(world, cat):
-            tech = technique_by_id(cat, t["technique_id"])
-            if not technique_available(tech):
-                continue
-            if netns_missing and tech.provided_by in ("operator", "llm"):
-                continue
-            if is_propose_only() and tech.provided_by == "llm":
-                continue                      # proposed, never executed: does not make it loop
-            runnable.append(t)
-        if not runnable:
-            # Catalog exhausted on a service: decide must still hand over to the
-            # LLM author (up to the per-service author-tries cap), unless nothing
-            # it would write could run (network perimeter absent).
-            if not netns_missing and _authorable_services(world, cat):
-                return "continue"
-            # Only an installable tool blocks us: pause and ask the operator (gate)
-            # instead of finishing. OFF in non-interactive runs -> classic finish.
+        tasks = plan_tasks(world, cat)
+        if not _runnable_tasks(tasks, cat, netns_missing):
+            # An installable tool blocks a technique: ask the operator (gate) FIRST.
+            # Installed -> the technique runs; refused/failed -> it is set aside at the
+            # next integrate. Either way the block is resolved before the author is
+            # handed more work. OFF in non-interactive runs.
             if is_install_gate() and state.get("pending_installs"):
                 return "install_gate"
+            # Catalog exhausted on a service: decide hands over to the LLM author (up
+            # to the per-service author-tries cap), unless nothing it would write could
+            # run (network perimeter absent). Same test as decide, so this "continue"
+            # always buys at least one author attempt.
+            if _author_turn(world, cat, tasks, netns_missing):
+                return "continue"
             print("\n[MISSION] Exhausted: no runnable in-scope task left — done.")
             return "finish"
     return "continue"

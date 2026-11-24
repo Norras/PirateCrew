@@ -90,3 +90,13 @@ def test_install_helper_rejects_invalid_sudoers(tmp_path):
         ti.install_helper("kali", bin_path=str(binp), sudoers_path=str(sudo),
                           check=lambda p: False)       # visudo -c fails
     assert not sudo.exists()                           # no invalid sudoers left behind
+
+
+def test_valid_tool_name_accepts_commands_rejects_prose():
+    # The LLM author's `tool` must be a single command token, not a prose
+    # description (which can never be on PATH and would livelock the mission).
+    for good in ["nmap", "python3", "smbclient", "john", "gobuster", "g++"]:
+        assert ti.valid_tool_name(good), good
+    for bad in ["", "ssh-username-enum (python script / metasploit auxiliary/scanner/ssh/ssh_enumusers)",
+                "a b", "x/y", "a;b", "-x"]:
+        assert not ti.valid_tool_name(bad), bad

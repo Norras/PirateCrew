@@ -31,6 +31,20 @@ def valid_package_name(name: str) -> bool:
     return bool(_PKG_RE.match(name or ""))
 
 
+# A plausible command token (binary / interpreter name): starts alphanumeric,
+# then letters/digits/`. _ + -`. Broader than a Debian package name (mixed case
+# allowed) but still a SINGLE token — no space, parenthesis, slash or shell meta.
+_TOOL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
+
+
+def valid_tool_name(name: str) -> bool:
+    """True if `name` is a single command token (e.g. ``nmap``, ``python3``,
+    ``g++``). Empty → False. Guards the LLM author's ``tool`` field: a prose
+    description (``"ssh-username-enum (python script / …)"``) can never be on
+    PATH and would make the technique block forever (and spin the mission)."""
+    return bool(_TOOL_RE.match(name or ""))
+
+
 def install_tool(pkg: str, run=subprocess.run, which=shutil.which) -> dict:
     """Request ``apt-get install -y <pkg>`` through the sudoers helper, in argv
     (never a shell). Validates the name first. Never raises.

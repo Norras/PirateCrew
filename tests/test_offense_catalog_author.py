@@ -22,6 +22,36 @@ def test_author_rejects_destructive_or_shell_template():
 def test_author_rejects_unparseable_output():
     assert author.author_technique("smb", "ctx", llm_invoke=lambda p: "sorry, I cannot") is None
 
+
+def test_author_reports_a_guardrail_rejection_to_the_caller():
+    # The caller (the mission) feeds rejections back to the author's next attempt;
+    # without it the author resubmits the same rejected template at every turn.
+    seen = []
+    assert author.author_technique("smb", "ctx", llm_invoke=lambda p: _BAD,
+                                   on_reject=lambda tid, reason, tpl: seen.append((tid, reason, tpl))) is None
+    assert seen == [("llm.bad", "shell metacharacter or destructive action", "rm -rf / ; curl {target}")]
+    # unreadable output is not a guardrail rejection: nothing to report
+    seen.clear()
+    author.author_technique("smb", "ctx", llm_invoke=lambda p: "sorry", on_reject=lambda *a: seen.append(a))
+    assert seen == []
+
+
+def test_author_rejects_prose_tool_name():
+    # The author sometimes fills `tool` with a prose description instead of a
+    # command token (seen in a real run). Such a tool can never be on PATH, so
+    # the technique blocks forever and spins the mission: reject it at authoring.
+    base = {"id": "llm.ssh.enum", "name": "E", "domain": "ssh", "service": "ssh",
+            "requires": ["none"], "command_template": "nmap -p {port} {target}",
+            "success_signal": "ok", "opens_session": False}
+    prose = "ssh-username-enum (python script / metasploit auxiliary/scanner/ssh/ssh_enumusers)"
+    assert author.author_technique("ssh", "ctx",
+        llm_invoke=lambda p: json.dumps({**base, "tool": prose})) is None
+    # a real binary stays accepted; an empty tool (builtin / no tool) stays accepted
+    assert author.author_technique("ssh", "ctx",
+        llm_invoke=lambda p: json.dumps({**base, "tool": "nmap"})) is not None
+    assert author.author_technique("ssh", "ctx",
+        llm_invoke=lambda p: json.dumps({**base, "tool": ""})) is not None
+
 def test_persist_roundtrips_through_loader(tmp_path):
     from state import mission_io
     from catalog.loader import load_catalog

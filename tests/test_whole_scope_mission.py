@@ -395,7 +395,7 @@ def _stub_author(monkeypatch):
     from catalog.loader import Technique
     authored = []
 
-    def _author(svc, ctx, invoke):
+    def _author(svc, ctx, invoke, **kw):
         authored.append(svc)
         return Technique(id="llm.stub", name="n", domain="ad", service=svc, requires=set(),
                          tool="smbclient", command_template="smbclient -L //{target} -N",
