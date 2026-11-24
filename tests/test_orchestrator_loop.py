@@ -359,6 +359,179 @@ def test_route_continues_when_runnable_task_remains():
     assert route_after_integrate({"cycle": 1, "max_cycles": 6, "thread_id": "t_route_cont"}) == "continue"
 
 
+def test_route_to_install_gate_only_when_enabled_and_pending(monkeypatch):
+    import orchestrator as orch
+    wm = WorldModel(scope=Scope.from_lines(["127.0.0.1/32"]))   # no service: nothing runnable/authorable
+    orch._MISSIONS["t_rg"] = wm
+    base = {"cycle": 1, "max_cycles": 10, "thread_id": "t_rg", "pending_installs": ["ncat"]}
+    monkeypatch.setattr(orch, "_INSTALL_GATE", False)
+    assert route_after_integrate(dict(base)) == "finish"        # gate OFF -> classic behaviour
+    monkeypatch.setattr(orch, "_INSTALL_GATE", True)
+    assert route_after_integrate(dict(base)) == "install_gate"
+    assert route_after_integrate({**base, "pending_installs": []}) == "finish"
+
+
+def test_route_cap_beats_install_gate(monkeypatch):
+    import orchestrator as orch
+    monkeypatch.setattr(orch, "_INSTALL_GATE", True)
+    assert route_after_integrate(
+        {"cycle": 10, "max_cycles": 10, "thread_id": "t_cap", "pending_installs": ["ncat"]}) == "finish"
+
+
+def test_record_install_decisions_excludes_declined_and_failed():
+    import orchestrator as orch
+    wm = WorldModel(scope=Scope.from_lines(["127.0.0.1/32"]))
+    orch._record_install_decisions(wm, {"ncat": "declined", "smbclient": "failed", "nmap": "installed"})
+    assert orch._declined_tools(wm) == {"ncat", "smbclient"}     # "installed" not set aside
+
+
+def test_drive_mission_prompts_installs_and_resumes():
+    import orchestrator as orch
+    from langgraph.types import Command
+    seq = [
+        {"__interrupt__": [type("I", (), {"value": ["ncat", "smbclient"]})()]},
+        {"final_response": "done"},
+    ]
+    resumed = {}
+
+    def invoke(arg, config):
+        if isinstance(arg, Command):
+            resumed["val"] = arg.resume
+            return seq[1]
+        return seq[0]
+
+    installed = []
+
+    def install(pkg):
+        installed.append(pkg)
+        return {"status": "installed" if pkg == "ncat" else "failed"}
+
+    answers = iter(["o", "n"])                       # ncat: yes(installed) ; smbclient: no(declined)
+    out = orch.drive_mission(invoke, {"configurable": {"thread_id": "t"}},
+                             {"question": "scope"}, prompt=lambda *_: next(answers), install=install)
+    assert out == {"final_response": "done"}
+    assert installed == ["ncat"]                     # a refusal never installs
+    assert resumed["val"] == {"ncat": "installed", "smbclient": "declined"}
+
+
+def test_end_to_end_install_gate_single_recon_no_reexec(monkeypatch, tmp_path):
+    """A1 proof: one invocation absorbs a missing-tool block via the install gate.
+    recon runs exactly once (the reprise routes to decide, never recon); the
+    blocked technique runs once after install; the mission terminates. Reuses the
+    REAL node_execute / node_integrate / route_after_integrate / install_gate /
+    drive_mission in a minimal graph wired like the real mission loop."""
+    import orchestrator as orch
+    from state import mission_io
+    from langgraph.graph import StateGraph, START, END
+    from langgraph.checkpoint.memory import MemorySaver
+    monkeypatch.setattr(mission_io, "MISSIONS_ROOT", tmp_path)
+    _patch_fake_agent(monkeypatch)
+    monkeypatch.setattr(orch, "_INSTALL_GATE", True)   # gate on regardless of TTY (auto-reset)
+
+    installed = set()
+
+    def fake_available(tech):
+        tool = (getattr(tech, "tool", "") or "").strip()
+        return True if (not tool or tool in orch.PYTHON_TOOLS) else tool in installed
+    monkeypatch.setattr(orch, "technique_available", fake_available)
+
+    tid = "t_e2e_install"
+    wm = WorldModel(scope=Scope.from_lines(["127.0.0.1/32"]))
+    orch._MISSIONS[tid] = wm
+
+    recon_calls = [0]
+
+    def recon(state, config):
+        recon_calls[0] += 1
+        wm.add_service("127.0.0.1", 445, name="smb")   # smb.enum_shares needs smbclient
+        return {"cycle": 0}
+
+    def decide(state, config):                          # deterministic: no LLM author / RAG
+        return {"planned": orch.plan_tasks(wm, orch._CATALOG)}
+
+    exec_runs = {}
+    real_execute = orch.node_execute
+
+    def counting_execute(state, config):                # count ACTUAL executions per technique
+        out = real_execute(state, config)
+        for r in out.get("execution_reports", []):
+            if r.get("status") in ("done", "error"):
+                k = (r["host"], r["service"], r["technique"], r.get("inputs_fp", ""), r.get("port"))
+                exec_runs[k] = exec_runs.get(k, 0) + 1
+        return out
+
+    g = StateGraph(orch.MissionState)
+    g.add_node("recon", recon)
+    g.add_node("decide", decide)
+    g.add_node("execute", counting_execute)
+    g.add_node("integrate", orch.node_integrate)
+    g.add_node("install_gate", orch.install_gate)
+    g.add_edge(START, "recon")
+    g.add_edge("recon", "decide")
+    g.add_edge("decide", "execute")
+    g.add_edge("execute", "integrate")
+    g.add_conditional_edges("integrate", orch.route_after_integrate,
+                            {"continue": "decide", "finish": END, "install_gate": "install_gate"})
+    g.add_edge("install_gate", "decide")
+    app = g.compile(checkpointer=MemorySaver())
+
+    config = {"configurable": {"thread_id": tid}}
+    out = orch.drive_mission(
+        app.invoke, config,
+        {"cycle": 0, "thread_id": tid, "max_cycles": 2, "planned": [], "execution_reports": []},
+        prompt=lambda *_: "o",
+        install=lambda pkg: (installed.add(pkg), {"status": "installed"})[1])
+
+    assert recon_calls[0] == 1                           # recon ran once despite the reprise
+    assert "smbclient" in installed                      # the gate installed it on approval
+    assert wm.is_tried("127.0.0.1", "smb", "smb.enum_shares", inputs_fp="", port=445) is True
+    assert exec_runs and all(v == 1 for v in exec_runs.values())  # A1: no technique executed twice
+    assert isinstance(out, dict)                         # terminated (no hang / no infinite loop)
+
+
+def test_integrate_publishes_validated_pending_installs(monkeypatch, tmp_path):
+    import orchestrator as orch
+    from state import mission_io
+    monkeypatch.setattr(mission_io, "MISSIONS_ROOT", tmp_path)
+    _patch_fake_agent(monkeypatch)
+    wm = WorldModel(scope=Scope.from_lines(["127.0.0.1/32"]))
+    wm.add_service("127.0.0.1", 445, name="smb")
+    wm.add_evidence({"kind": "tool_install_declined", "tool": "smbclient"})
+    orch._MISSIONS["t_pending"] = wm
+    cfg = {"configurable": {"thread_id": "t_pending"}}
+    base = {"host": "127.0.0.1", "service": "smb", "port": 445, "inputs_fp": ""}
+    reports = [
+        {"status": "blocked_missing_tool", "tool": "ncat", "technique": "t1", **base},
+        {"status": "blocked_missing_tool", "tool": "ncat", "technique": "t1", **base},   # dup
+        {"status": "blocked_missing_tool", "tool": "smbclient", "technique": "t2", **base},  # declined
+        {"status": "blocked_missing_tool", "tool": "a;b", "technique": "t3", **base},     # invalid
+        {"status": "done", "tool": "", "technique": "smb.port_probe", **base},
+    ]
+    out = orch.node_integrate({"execution_reports": reports, "cycle": 0}, cfg)
+    assert out["pending_installs"] == ["ncat"]   # deduped; "smbclient" set aside; "a;b" invalid
+
+
+def test_pending_installs_skips_propose_only_and_netns(monkeypatch, tmp_path):
+    import orchestrator as orch
+    from state import mission_io
+    monkeypatch.setattr(mission_io, "MISSIONS_ROOT", tmp_path)
+    _patch_fake_agent(monkeypatch)
+    wm = WorldModel(scope=Scope.from_lines(["127.0.0.1/32"]))
+    wm.add_service("127.0.0.1", 445, name="smb")
+    orch._MISSIONS["t_pend_filter"] = wm
+    cfg = {"configurable": {"thread_id": "t_pend_filter"}}
+    monkeypatch.setattr(orch, "_PROPOSE_ONLY", True)             # propose-only ON (auto-reset)
+    base = {"host": "127.0.0.1", "service": "smb", "port": 445, "inputs_fp": "", "technique": "t"}
+    reports = [
+        {"status": "blocked_missing_tool", "tool": "hydra", "provided_by": "llm", **base},       # propose-only llm -> skip
+        {"status": "blocked_missing_tool", "tool": "medusa", "provided_by": "operator", **base},  # operator + netns -> skip
+        {"status": "blocked_missing_tool", "tool": "ncat", "provided_by": "builtin", **base},     # builtin -> kept
+        {"status": "blocked_no_netns", "detail": "", **base},                                     # -> netns_missing
+    ]
+    out = orch.node_integrate({"execution_reports": reports, "cycle": 0}, cfg)
+    assert out["pending_installs"] == ["ncat"]   # a technique that won't run anyway is never offered (design #4)
+
+
 def test_start_mission_reuses_worldmodel_on_same_thread():
     import orchestrator as orch
     sc = Scope.from_lines(["127.0.0.1/32"])

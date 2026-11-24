@@ -321,9 +321,29 @@ and `catalog/operator/` (local, not versioned - templates to fill in, see
 ### Missing tool (escalation)
 
 If a technique requires an **external binary that is absent** (checked with `shutil.which`),
-the mission does not run it: it **flags** it ("install `smbclient`"), does not "burn" it
-in the ledger, and **resumes** it automatically after installation + relaunch of the
-mission. The human stays in control of the installed capabilities.
+the mission does not run it: it **flags** it, does not "burn" it in the ledger, and keeps it
+replannable. The human stays in control of the installed capabilities.
+
+**Install on approval (interactive REPL).** When the mission is driven from an interactive
+terminal, a missing installable tool does **not** end the mission: it **pauses** and asks the
+operator **package by package** (`o/n`). On `o`, the package is installed and the **same**
+mission continues — the technique that was waiting runs, and the scope is **never re-swept**
+(reconnaissance runs once). A refused/failed package is set aside for the run and not asked
+again. One mission thus absorbs several successive tool requests with no relaunch.
+
+- One-time root setup (the REPL runs non-root and cannot pose the helper itself):
+
+  ```bash
+  sudo python -m offense.toolinstall install-helper   # poses /usr/local/sbin/pc-install + sudoers
+  ```
+
+  This installs a helper that validates the package name (Debian format) and runs
+  `apt-get install -y` in argv (no shell), plus a sudoers rule limited to that absolute path —
+  the same shape as `pc-netns-exec`. Installs run on the host (apt needs egress outside the
+  scope namespace); the operator's `o/n` and the name validation are the guards.
+- Toggle the gate with `install-gate on|off` in the REPL. It is **active only in an interactive
+  session**; in a non-interactive run (tests, CI, cron) the mission keeps the classic behavior —
+  flag the missing tool and finish, install it then relaunch.
 
 ## Recommended environment (Kali)
 

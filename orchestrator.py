@@ -1,5 +1,6 @@
 import ipaddress
 import os
+import sys
 import re
 import shutil
 import socket
@@ -9,6 +10,7 @@ import threading
 import offense.executor
 import offense.netns
 import offense.catalog_author
+import offense.toolinstall
 try:
     import resource
 except ImportError:  # Windows
@@ -18,6 +20,7 @@ from dotenv import load_dotenv
 from langchain_anthropic import ChatAnthropic
 from langgraph.graph import StateGraph, START, END
 from langgraph.checkpoint.memory import MemorySaver
+from langgraph.types import interrupt, Command
 
 from scope import load_scope, set_active_scope, ScopeError, _audit as _audit_event
 from state.world_model import WorldModel, Credential, Session, Vector, inputs_fingerprint
@@ -83,6 +86,24 @@ def set_propose_only(on: bool) -> None:
 def is_propose_only() -> bool:
     """Current state of propose-only mode."""
     return _PROPOSE_ONLY
+
+
+# Install-on-approval gate: when a mission would finish only because an installable
+# tool is missing, pause and ask the operator (per package). OFF by default; the
+# REPL enables it only in an interactive session (stdin is a TTY), so direct
+# invokes (tests, CI, cron) keep the classic flag-and-finish behaviour.
+_INSTALL_GATE = False
+
+
+def set_install_gate(on: bool) -> None:
+    """Enable/disable the process-wide install-on-approval gate."""
+    global _INSTALL_GATE
+    _INSTALL_GATE = bool(on)
+
+
+def is_install_gate() -> bool:
+    """Current state of the install-on-approval gate."""
+    return _INSTALL_GATE
 
 
 def _vprint(msg: str) -> None:
@@ -217,6 +238,7 @@ class MissionState(TypedDict, total=False):
     mission_success: bool
     netns_missing: bool  # network perimeter absent this cycle: operator/llm path not executable
     resume: bool         # resume after "authorize": direct mission, no LLM routing
+    pending_installs: List[str]  # validated packages awaiting operator install this cycle
 
 
 llm = ChatAnthropic(model="claude-sonnet-4-6")
@@ -1591,7 +1613,8 @@ def node_execute(state: MissionState, config):
                                 "technique": tech.id, "host": task["host"]})
             reports.append({"technique": tech.id, "host": task["host"],
                             "service": task["service"], "port": port, "inputs_fp": inputs_fp,
-                            "status": "blocked_missing_tool", "tool": tech.tool, "detail": msg})
+                            "status": "blocked_missing_tool", "tool": tech.tool, "detail": msg,
+                            "provided_by": tech.provided_by})
             continue
         # DETERMINISTIC offensive path (operator/llm): rendering + guarded executor,
         # never through the LLM agent. Builtin techniques keep the agent path.
@@ -1686,6 +1709,22 @@ def node_execute(state: MissionState, config):
     return {"execution_reports": reports}
 
 
+def _declined_tools(world: WorldModel) -> set:
+    """Tools the operator refused or that failed to install this mission
+    (evidence `tool_install_declined`): set aside, never re-offered (A3)."""
+    return {e.get("tool", "") for e in world.evidence
+            if e.get("kind") == "tool_install_declined" and e.get("tool")}
+
+
+def _record_install_decisions(world: WorldModel, decisions: dict) -> None:
+    """Set aside each refused/failed tool (A3) as `tool_install_declined`. An
+    `installed` tool is recorded nowhere — it becomes available and is replanned
+    normally at `decide`."""
+    for tool, outcome in (decisions or {}).items():
+        if tool and outcome in ("declined", "failed"):
+            world.add_evidence({"kind": "tool_install_declined", "tool": tool})
+
+
 def node_integrate(state: MissionState, config):
     thread_id = config["configurable"]["thread_id"]
     world = get_world(thread_id)
@@ -1750,6 +1789,26 @@ def node_integrate(state: MissionState, config):
         hints = " ; ".join(f"{t} (`sudo apt install -y {t}`)" for t in missing)
         summary += ("\n⚠ Techniques waiting for a missing tool: " + hints +
                     ". Install it/them in the environment (Kali) then relaunch the same mission to unblock them.")
+    # Install-on-approval: the validated, not-yet-declined packages this cycle, in
+    # first-seen order. The route reads this (it does not re-inspect the world); the
+    # interactive gate prompts the operator per package (see install_gate / drive_mission).
+    # Design #4: never offer a tool for a technique that would NOT run anyway —
+    # a propose-only LLM technique, or an operator/llm technique with no network perimeter.
+    declined = _declined_tools(world)
+    _netns_missing = any(r.get("status") == "blocked_no_netns" for r in reports)
+    pending_installs: List[str] = []
+    for r in reports:
+        if r.get("status") != "blocked_missing_tool":
+            continue
+        pb = r.get("provided_by", "")
+        if is_propose_only() and pb == "llm":
+            continue
+        if _netns_missing and pb in ("operator", "llm"):
+            continue
+        tool = r.get("tool", "")
+        if (tool and offense.toolinstall.valid_package_name(tool)
+                and tool not in declined and tool not in pending_installs):
+            pending_installs.append(tool)
     # "Network perimeter absent" escalation: same contract as the missing tool —
     # operator/llm techniques are NOT marked (replannable once the namespace
     # is in place), the operator is warned once per cycle.
@@ -1763,10 +1822,11 @@ def node_integrate(state: MissionState, config):
         mission_io.save_world(world, thread_id)
     except Exception as e:  # best-effort persistence: never interrupt the mission
         print(f"[MISSION] warning: persistence failed ({type(e).__name__})")
-    return {"cycle": cycle, "final_response": summary, "netns_missing": bool(netns_blocked)}
+    return {"cycle": cycle, "final_response": summary, "netns_missing": bool(netns_blocked),
+            "pending_installs": pending_installs}
 
 
-def route_after_integrate(state: MissionState) -> Literal["continue", "finish"]:
+def route_after_integrate(state: MissionState) -> Literal["continue", "finish", "install_gate"]:
     """Continue as long as plannable tasks remain on an in-scope host and
     the cycle cap is not reached; otherwise finish (exhaustion/cap)."""
     if state.get("cycle", 0) >= state.get("max_cycles", _default_max_cycles()):
@@ -1795,13 +1855,65 @@ def route_after_integrate(state: MissionState) -> Literal["continue", "finish"]:
             runnable.append(t)
         if not runnable:
             # Catalog exhausted on a service: decide must still hand over to the
-            # LLM author (once per service), unless nothing it would write
-            # could run (network perimeter absent).
+            # LLM author (up to the per-service author-tries cap), unless nothing
+            # it would write could run (network perimeter absent).
             if not netns_missing and _authorable_services(world, cat):
                 return "continue"
+            # Only an installable tool blocks us: pause and ask the operator (gate)
+            # instead of finishing. OFF in non-interactive runs -> classic finish.
+            if is_install_gate() and state.get("pending_installs"):
+                return "install_gate"
             print("\n[MISSION] Exhausted: no runnable in-scope task left — done.")
             return "finish"
     return "continue"
+
+
+def install_gate(state: MissionState, config):
+    """Pure gate node: interrupt the mission with the packages awaiting install,
+    then (on resume) record the operator's per-package decisions. The apt call
+    itself lives in the REPL (`drive_mission`), NEVER here — so re-executing this
+    node on resume replays no side effect. Routes back to `decide`."""
+    decisions = interrupt(state.get("pending_installs", []))
+    world = _MISSIONS.get(config["configurable"]["thread_id"])
+    if world is not None:
+        _record_install_decisions(world, decisions or {})
+    return {}
+
+
+def _interrupt_payload(result):
+    """The pending-install list carried by an interrupted invoke result, else
+    None. Reads the `__interrupt__` surface (tuple of Interrupt objects, each
+    with `.value`)."""
+    if not isinstance(result, dict):
+        return None
+    interrupts = result.get("__interrupt__")
+    if not interrupts:
+        return None
+    first = interrupts[0]
+    return getattr(first, "value", first)
+
+
+def drive_mission(invoke, config, state, prompt=input,
+                  install=offense.toolinstall.install_tool):
+    """Run a mission to completion, handling install-gate interruptions in the
+    REPL. On each interruption, ask the operator per package; `o`/`oui`/`y`/`yes`
+    installs (status `installed`/`failed`), anything else is `declined`; then
+    resume the SAME invocation with the decisions. The apt call and the operator
+    interaction live here, never in the graph. Returns the final (non-interrupted)
+    result."""
+    result = invoke(state, config)
+    while True:
+        pending = _interrupt_payload(result)
+        if pending is None:
+            return result
+        decisions = {}
+        for pkg in pending:
+            answer = (prompt(f"[INSTALL] install '{pkg}'? [o/N] ") or "").strip().lower()
+            if answer in ("o", "oui", "y", "yes"):
+                decisions[pkg] = install(pkg).get("status", "failed")
+            else:
+                decisions[pkg] = "declined"
+        result = invoke(Command(resume=decisions), config)
 
 
 # --- 6. MASTER GRAPH CONSTRUCTION ------------------------------------------- #
@@ -1815,6 +1927,7 @@ master_workflow.add_node("recon", node_recon)
 master_workflow.add_node("decide", node_decide)
 master_workflow.add_node("execute", node_execute)
 master_workflow.add_node("integrate", node_integrate)
+master_workflow.add_node("install_gate", install_gate)
 master_workflow.add_node("enter", enter_autonomous_mission)
 
 master_workflow.add_conditional_edges(
@@ -1842,8 +1955,11 @@ master_workflow.add_edge("execute", "integrate")
 master_workflow.add_conditional_edges(
     "integrate",
     route_after_integrate,
-    {"continue": "decide", "finish": END},
+    {"continue": "decide", "finish": END, "install_gate": "install_gate"},
 )
+# After the operator's install decisions, re-plan on the kept world (never recon):
+# the just-installed technique becomes runnable; tried ones are not replanned.
+master_workflow.add_edge("install_gate", "decide")
 
 master_workflow.add_edge("delegate_pirate", END)
 master_workflow.add_edge("delegate_analyst", END)
@@ -1875,6 +1991,12 @@ if __name__ == "__main__":
     else:
         print("Tip: type \"verbose\" to enable detailed diagnostics (ports/services/tasks).")
 
+    # Install-on-approval gate: active only in an interactive terminal (TTY), so
+    # non-interactive runs keep the classic flag-and-finish behaviour.
+    set_install_gate(sys.stdin.isatty())
+    if is_install_gate():
+        print("[INSTALL] install-on-approval gate enabled (type \"install-gate off\" to disable).")
+
     _last_mission_id, _last_target = None, None
 
     while True:
@@ -1903,6 +2025,15 @@ if __name__ == "__main__":
                 else:
                     set_propose_only(_parts[1] in ("on", "1", "true", "yes", "oui"))
                 print(f"[PROPOSE-ONLY] mode {'enabled' if is_propose_only() else 'disabled'}.")
+                continue
+
+            # Install-on-approval gate toggle: "install-gate [on|off]".
+            if _parts[0] == "install-gate":
+                if len(_parts) == 1:
+                    set_install_gate(not is_install_gate())
+                else:
+                    set_install_gate(_parts[1] in ("on", "1", "true", "yes", "oui"))
+                print(f"[INSTALL] gate {'enabled' if is_install_gate() else 'disabled'}.")
                 continue
 
             # List the sessions of the last mission.
@@ -1967,7 +2098,7 @@ if __name__ == "__main__":
 
             result = {}
             try:
-                result = master_orchestrator.invoke(initial_state, config=config)
+                result = drive_mission(master_orchestrator.invoke, config, initial_state)
             finally:
                 # Guarantees world.json + report even on Ctrl-C / exception.
                 w = _MISSIONS.get(mission_id)
