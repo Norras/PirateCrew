@@ -46,6 +46,28 @@ def is_verbose() -> bool:
     return _VERBOSE
 
 
+# --- Depth caps (configurable via env, PIRATECREW_* style) ------------------ #
+def _env_int(name: str, default: int) -> int:
+    """Positive int from env var `name`, else `default` (absent / empty /
+    non-integer / < 1). Never raises."""
+    try:
+        value = int(os.getenv(name, "").strip())
+    except (TypeError, ValueError):
+        return default
+    return value if value >= 1 else default
+
+
+def _default_max_cycles() -> int:
+    """Default mission cycle cap (PIRATECREW_MAX_CYCLES, default 10)."""
+    return _env_int("PIRATECREW_MAX_CYCLES", 10)
+
+
+def _author_tries() -> int:
+    """How many times the LLM author may be invoked per service in a mission
+    (PIRATECREW_AUTHOR_TRIES, default 3)."""
+    return _env_int("PIRATECREW_AUTHOR_TRIES", 3)
+
+
 # --- Propose-only mode ------------------------------------------------------ #
 # Enabled through PIRATECREW_PROPOSE_ONLY (1/true/on/oui): techniques
 # authored by the LLM are proposed/persisted but NEVER executed.
@@ -462,7 +484,7 @@ def enter_autonomous_mission(state: MissionState, config):
             print(warning)
     except offense.netns.NetnsError as exc:
         print(f"[NETNS] Offensive path disabled: {exc}")
-    return {"thread_id": thread_id, "cycle": 0, "max_cycles": state.get("max_cycles", 6),
+    return {"thread_id": thread_id, "cycle": 0, "max_cycles": state.get("max_cycles", _default_max_cycles()),
             "finished": False}
 
 
@@ -1368,7 +1390,7 @@ def node_recon(state: MissionState, config):
     explore_services(world)
     services = sorted({s.name for h in world.in_scope_hosts() for s in h.services if s.name})
     return {"recon_results": raw, "discovered_services": services,
-            "max_cycles": state.get("max_cycles", 6)}
+            "max_cycles": state.get("max_cycles", _default_max_cycles())}
 
 
 def _service_has_vectors(world: WorldModel, host: str, service: str, port: int) -> bool:
@@ -1397,16 +1419,17 @@ def _dry_services(world: WorldModel, catalog, planned) -> List[str]:
     return out
 
 
-def _already_authored(world: WorldModel, service: str) -> bool:
-    """True if the LLM author has already been called for this service, whether or not
-    it produced a technique (one attempt per service and per mission)."""
-    return any(e.get("kind") in ("llm_technique", "llm_author_attempt")
-               and e.get("service") == service for e in world.evidence)
+def _author_attempts(world: WorldModel, service: str) -> int:
+    """How many times the LLM author has been invoked for this service in the
+    mission. Counts `llm_author_attempt` (traced BEFORE each call), so a call
+    that produced nothing still counts — this is what bounds retries at the cap."""
+    return sum(1 for e in world.evidence
+               if e.get("kind") == "llm_author_attempt" and e.get("service") == service)
 
 
 def _authorable_services(world: WorldModel, catalog) -> List[str]:
     """Exhausted services that the LLM author has not yet handled in this mission."""
-    return [s for s in _dry_services(world, catalog, []) if not _already_authored(world, s)]
+    return [s for s in _dry_services(world, catalog, []) if _author_attempts(world, s) < _author_tries()]
 
 
 def _redact(text: str, secrets) -> str:
@@ -1514,7 +1537,7 @@ def node_decide(state: MissionState, config):
     if not tasks:
         authored = False
         for svc in _dry_services(world, _effective_catalog(thread_id), tasks):
-            if _already_authored(world, svc):
+            if _author_attempts(world, svc) >= _author_tries():
                 continue
             world.add_evidence({"kind": "llm_author_attempt", "service": svc})
             kw = {"vector_mode": True} if any(v.service == svc for v in world.vectors) else {}
@@ -1746,7 +1769,7 @@ def node_integrate(state: MissionState, config):
 def route_after_integrate(state: MissionState) -> Literal["continue", "finish"]:
     """Continue as long as plannable tasks remain on an in-scope host and
     the cycle cap is not reached; otherwise finish (exhaustion/cap)."""
-    if state.get("cycle", 0) >= state.get("max_cycles", 6):
+    if state.get("cycle", 0) >= state.get("max_cycles", _default_max_cycles()):
         print("\n[MISSION] Cycle cap reached — done.")
         return "finish"
     if state.get("finished"):
@@ -1934,7 +1957,7 @@ if __name__ == "__main__":
                 "goal": user_input,
                 "thread_id": mission_id,
                 "cycle": 0,
-                "max_cycles": 6,
+                "max_cycles": _default_max_cycles(),
                 "discovered_services": [],
                 "rag_context": "",
                 "planned": [],

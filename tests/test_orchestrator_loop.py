@@ -842,23 +842,25 @@ def test_route_continues_to_let_the_author_handle_an_exhausted_service(monkeypat
     assert route_after_integrate({**base, "netns_missing": True}) == "finish"
 
 
-def test_author_one_attempt_per_service(monkeypatch):
-    # The author proposes nothing usable: the attempt counts anyway, otherwise the
-    # loop would call it again every cycle up to the cap.
+def test_author_retries_a_dry_service_up_to_the_cap(monkeypatch):
+    # The author proposes nothing usable each time; the attempt counts anyway.
+    # With the cap at 2, a dry service is re-authored twice then stops — and the
+    # loop finishes once the service is no longer authorable.
     import orchestrator as orch
     import offense.catalog_author as author
+    monkeypatch.setenv("PIRATECREW_AUTHOR_TRIES", "2")
     monkeypatch.setattr(orch, "technique_available", lambda t: True)
     monkeypatch.setattr(orch, "_rag_for_author", lambda svc, search=None: "")
     calls = []
     monkeypatch.setattr(author, "author_technique",
                         lambda svc, ctx, invoke: calls.append(svc) or None)
-    _smb_exhausted("t_author_once", monkeypatch)
-    cfg = {"configurable": {"thread_id": "t_author_once"}}
-    orch.node_decide({"discovered_services": []}, cfg)
-    orch.node_decide({"discovered_services": []}, cfg)
-    assert calls == ["smb"]
-    assert route_after_integrate({"cycle": 2, "max_cycles": 6,
-                                  "thread_id": "t_author_once"}) == "finish"
+    _smb_exhausted("t_author_cap", monkeypatch)
+    cfg = {"configurable": {"thread_id": "t_author_cap"}}
+    for _ in range(3):                      # 3 decide cycles, cap = 2
+        orch.node_decide({"discovered_services": []}, cfg)
+    assert calls == ["smb", "smb"]          # re-authored twice, then capped
+    assert route_after_integrate({"cycle": 2, "max_cycles": 10,
+                                  "thread_id": "t_author_cap"}) == "finish"
 
 
 def test_route_does_not_loop_on_an_llm_technique_in_propose_only(monkeypatch):
@@ -901,3 +903,17 @@ def test_netns_missing_is_a_declared_state_channel():
     # LangGraph only accepts, as node output, keys declared in the state.
     import orchestrator as orch
     assert "netns_missing" in orch.MissionState.__annotations__
+
+
+def test_default_max_cycles_from_env(monkeypatch):
+    # The cycle cap default is configurable via PIRATECREW_MAX_CYCLES (default 10);
+    # an absent/invalid/<1 value falls back to the default, never raises.
+    import orchestrator as orch
+    monkeypatch.delenv("PIRATECREW_MAX_CYCLES", raising=False)
+    assert orch._default_max_cycles() == 10
+    monkeypatch.setenv("PIRATECREW_MAX_CYCLES", "15")
+    assert orch._default_max_cycles() == 15
+    monkeypatch.setenv("PIRATECREW_MAX_CYCLES", "abc")   # invalide -> défaut
+    assert orch._default_max_cycles() == 10
+    monkeypatch.setenv("PIRATECREW_MAX_CYCLES", "0")     # < 1 -> défaut
+    assert orch._default_max_cycles() == 10
