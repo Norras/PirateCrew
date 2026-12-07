@@ -20,7 +20,7 @@ def _audit_block(tag: str, detail: str) -> None:
 def execute_command(rendered: str, *, timeout: int = 120, runner=None) -> tuple[str, str]:
     """Run `rendered` if the guardrails pass. Never raises.
 
-    Returns `(status, output)` with status in {"done", "error",
+    Returns `(status, output)` with status in {"done", "timeout", "error",
     "blocked_shell_meta", "blocked_destructive", "blocked_out_of_scope",
     "blocked_no_netns"}.
     `runner(argv, timeout) -> str` is injectable. By default the command runs
@@ -50,6 +50,15 @@ def execute_command(rendered: str, *, timeout: int = 120, runner=None) -> tuple[
         if runner is None:
             runner = netns.run_isolated  # resolved at call time: network boundary by default
         return ("done", runner(argv, timeout))
+    except netns.CommandTimeout as e:
+        # Killed by its deadline: an honest "timeout", never "done" — the
+        # technique must not be recorded as if it had completed.
+        return ("timeout", str(e))
+    except netns.CommandFailed as e:
+        # C6/C9: the chosen binary could not be executed (exit 126/127) or was killed by a signal
+        # before its deadline — an honest execution error, never "done". (CommandTimeout, a
+        # subclass, is caught above and stays a "timeout".)
+        return ("error", str(e))
     except netns.NetnsError as e:
         _audit_block("blocked_no_netns", str(e))
         return ("blocked_no_netns", str(e))

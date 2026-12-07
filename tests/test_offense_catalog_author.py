@@ -22,6 +22,116 @@ def test_author_rejects_destructive_or_shell_template():
 def test_author_rejects_unparseable_output():
     assert author.author_technique("smb", "ctx", llm_invoke=lambda p: "sorry, I cannot") is None
 
+
+def test_build_author_prompt_does_not_duplicate_working_directory_note():
+    # F4 / §13.8: the working-directory note reaches the author via `context` (_author_context),
+    # not a second copy in the prompt body — the sensitive author prompt stays free of it.
+    assert "working directory" not in author.build_author_prompt("smb", "mission context")
+
+
+def test_author_reports_a_guardrail_rejection_to_the_caller():
+    # The caller (the mission) feeds rejections back to the author's next attempt;
+    # without it the author resubmits the same rejected template at every turn.
+    seen = []
+    assert author.author_technique("smb", "ctx", llm_invoke=lambda p: _BAD,
+                                   on_reject=lambda tid, reason, tpl: seen.append((tid, reason, tpl))) is None
+    assert seen == [("llm.bad", "shell metacharacter or destructive action", "rm -rf / ; curl {target}")]
+    # unreadable output is not a guardrail rejection: nothing to report
+    seen.clear()
+    author.author_technique("smb", "ctx", llm_invoke=lambda p: "sorry", on_reject=lambda *a: seen.append(a))
+    assert seen == []
+
+
+def test_author_reports_an_errored_llm_call_to_on_fail():
+    # A failed author CALL (bad model id, auth error, API down) must be VISIBLE,
+    # not swallowed into a bare None: the caller records WHY the author produced
+    # nothing (this is what makes a broken author model diagnosable).
+    seen = []
+    def boom(_p):
+        raise RuntimeError("model not found: claude-mythos-5-2")
+    t = author.author_technique("ssh", "ctx", llm_invoke=boom,
+                                on_fail=lambda reason: seen.append(reason))
+    assert t is None
+    assert len(seen) == 1 and "RuntimeError" in seen[0] and "model not found" in seen[0]
+
+
+def test_author_reports_unreadable_output_to_on_fail():
+    # Output that does not parse into a technique (e.g. a refusal in prose) is
+    # reported via on_fail, with a snippet so the operator sees what came back.
+    seen = []
+    author.author_technique("ssh", "ctx", llm_invoke=lambda p: "sorry, I can't help with that",
+                            on_fail=lambda reason: seen.append(reason))
+    assert len(seen) == 1 and "sorry, I can't help with that" in seen[0]
+
+
+def test_author_does_not_call_on_fail_on_guardrail_rejection():
+    # A guardrail rejection is reported via on_reject, NEVER via on_fail: the two
+    # outcomes are distinct and must not both fire for one call.
+    fails, rejects = [], []
+    author.author_technique("smb", "ctx", llm_invoke=lambda p: _BAD,
+                            on_reject=lambda *a: rejects.append(a),
+                            on_fail=lambda reason: fails.append(reason))
+    assert rejects and not fails
+
+
+def test_author_does_not_call_on_fail_on_success():
+    fails = []
+    t = author.author_technique("smb", "ctx", llm_invoke=lambda p: _GOOD,
+                                on_fail=lambda reason: fails.append(reason))
+    assert t is not None and fails == []
+
+
+def test_author_rejects_prose_tool_name():
+    # The author sometimes fills `tool` with a prose description instead of a
+    # command token (seen in a real run). Such a tool can never be on PATH, so
+    # the technique blocks forever and spins the mission: reject it at authoring.
+    base = {"id": "llm.ssh.enum", "name": "E", "domain": "ssh", "service": "ssh",
+            "requires": ["none"], "command_template": "nmap -p {port} {target}",
+            "success_signal": "ok", "opens_session": False}
+    prose = "ssh-username-enum (python script / metasploit auxiliary/scanner/ssh/ssh_enumusers)"
+    assert author.author_technique("ssh", "ctx",
+        llm_invoke=lambda p: json.dumps({**base, "tool": prose})) is None
+    # a real binary stays accepted; an empty tool (builtin / no tool) stays accepted
+    assert author.author_technique("ssh", "ctx",
+        llm_invoke=lambda p: json.dumps({**base, "tool": "nmap"})) is not None
+    assert author.author_technique("ssh", "ctx",
+        llm_invoke=lambda p: json.dumps({**base, "tool": ""})) is not None
+
+
+def test_author_rejects_denylisted_tool_or_argv0():
+    # An llm technique whose declared `tool` OR whose template argv0 is a deny-listed
+    # interpreter/shell/wrapper is rejected at authoring — defense in depth on top of the
+    # execution-time barrier; the agent must never be handed one (A3).
+    base = {"id": "llm.x", "name": "X", "domain": "network", "service": "ssh",
+            "requires": ["none"], "success_signal": "ok", "opens_session": False}
+    seen = []
+    # (1) declared tool is a shell, template binary is fine
+    assert author.author_technique("ssh", "ctx",
+        llm_invoke=lambda p: json.dumps({**base, "tool": "bash",
+                                         "command_template": "nmap -p {port} {target}"}),
+        on_reject=lambda *a: seen.append(a)) is None
+    # (2) template argv0 is an interpreter, tool left empty
+    assert author.author_technique("ssh", "ctx",
+        llm_invoke=lambda p: json.dumps({**base, "tool": "",
+                                         "command_template": "perl -e {param} {target}"})) is None
+    assert seen and "deny-listed" in seen[0][1]
+
+
+def test_author_reject_names_the_denylisted_token_not_the_clean_tool():
+    # C8: the declared `tool` is a real binary but the TEMPLATE's argv0 is the deny-listed one.
+    # The reject must name the argv0 (what would execute), not the clean tool — otherwise the
+    # author learns to avoid the wrong binary.
+    base = {"id": "llm.x", "name": "X", "domain": "network", "service": "ssh",
+            "requires": ["none"], "success_signal": "ok", "opens_session": False}
+    seen = []
+    assert author.author_technique("ssh", "ctx",
+        llm_invoke=lambda p: json.dumps({**base, "tool": "nmap",
+                                         "command_template": "python -c {param} {target}"}),
+        on_reject=lambda *a: seen.append(a)) is None
+    assert seen and "deny-listed" in seen[0][1]
+    assert "python" in seen[0][1] and "nmap" not in seen[0][1]
+
+
 def test_persist_roundtrips_through_loader(tmp_path):
     from state import mission_io
     from catalog.loader import load_catalog

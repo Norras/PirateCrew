@@ -60,3 +60,28 @@ def test_default_runner_never_reaches_plain_subprocess(monkeypatch):
     monkeypatch.setattr(reg, "_run", lambda argv, timeout=120: ran.append(argv) or "executed")
     status, _out = ex.execute_command("nmap 127.0.0.1")
     assert status == "blocked_no_netns" and ran == []
+
+
+def test_execute_command_timeout_is_not_done():
+    # B1: a command killed by the deadline (GNU `timeout`, exit 124/137) must NOT
+    # be reported "done". The runner raises netns.CommandTimeout; execute_command
+    # maps it to the honest "timeout" status, keeping whatever partial output there was.
+    import offense.netns as netns
+    set_active_scope(Scope.from_lines(["127.0.0.1/32"]))
+
+    def timed_out(argv, timeout=120):
+        raise netns.CommandTimeout("partial banner")
+    status, out = ex.execute_command("nmap 127.0.0.1", runner=timed_out)
+    assert status == "timeout" and "partial banner" in out
+
+
+def test_execute_command_not_runnable_binary_is_error_not_done():
+    # C6: the runner raised CommandNotRunnable (GNU `timeout` exit 126/127 — the chosen binary is a
+    # wrapper name or is not installed). execute_command must NOT report 'done': an honest 'error'.
+    import offense.netns as netns
+    set_active_scope(Scope.from_lines(["127.0.0.1/32"]))
+
+    def not_runnable(argv, timeout=120):
+        raise netns.CommandNotRunnable("binary not runnable (exit 127)")
+    status, out = ex.execute_command("nmap 127.0.0.1", runner=not_runnable)
+    assert status == "error" and "not runnable" in out

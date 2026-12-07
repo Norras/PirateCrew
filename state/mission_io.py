@@ -1,6 +1,7 @@
 """Mission identity and on-disk persistence (missions/<id>/world.json)."""
 import json
 import re
+import shutil
 from datetime import datetime
 from pathlib import Path
 
@@ -20,6 +21,13 @@ def mission_dir(mission_id: str, root: Path | None = None) -> Path:
     """Mission directory; MISSIONS_ROOT is resolved at call time (monkeypatchable)."""
     root = MISSIONS_ROOT if root is None else root
     return Path(root) / mission_id
+
+
+def work_dir(mission_id: str, root: Path | None = None) -> Path:
+    """Per-mission writable scratch dir: `missions/<id>/work`. The repository is otherwise
+    mounted read-only inside the namespace (D1); the orchestrator creates this 0700 and hands
+    it to the helper as the command's cwd so a tool has exactly one place it may write."""
+    return mission_dir(mission_id, root) / "work"
 
 
 def save_world(world, mission_id: str, root: Path | None = None) -> Path:
@@ -55,7 +63,10 @@ def render_report(world) -> str:
         for h in world.in_scope_hosts()
         for s in h.services
     ]
-    tools = [e for e in world.evidence if e.get("kind") == "tool_request"]
+    # R11: a tool now present on PATH is no longer "missing" (the operator installed it since).
+    tools = [e for e in world.evidence if e.get("kind") == "tool_request"
+             and shutil.which(e.get("tool") or "") is None]
+    notes = [e for e in world.evidence if e.get("kind") == "note"]
     L = [
         "# Mission report",
         "",
@@ -87,6 +98,13 @@ def render_report(world) -> str:
             for (h, svc, tech, _fp, port), status in world.technique_ledger.items()
         ],
     ]
+    # R11: Findings — operator notes and attack vectors. The report is the operator artifact
+    # (credentials in clear), so a vector's path/param are admitted here (unlike audit.log).
+    if notes or world.vectors:
+        L += ["", "## Findings"]
+        L += [f"- note: {e.get('detail', '') or e.get('host', '')}" for e in notes]
+        L += [f"- vector: {v.host}:{v.port}/{v.service} {v.vector_kind} {v.path}"
+              + (f" (param {v.param})" if v.param else "") for v in world.vectors]
     if tools:
         L += ["", "## Missing tools", *[f"- {_fmt_tool(e)}" for e in tools]]
     return "\n".join(L) + "\n"

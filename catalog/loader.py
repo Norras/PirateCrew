@@ -30,6 +30,19 @@ class Technique:
     success_signal: str    # pattern indicating success in the output
     provided_by: str       # "builtin" | "operator"
     opens_session: bool = False  # success opens a session (unauthorized by default)
+    timeout_s: int | None = None  # per-technique execution deadline (s); None ⇒ caller's default
+
+
+_TIMEOUT_CAP = 600
+
+
+def _coerce_timeout(value) -> int | None:
+    """A per-technique deadline is a plain int in [1, `_TIMEOUT_CAP`] seconds. Anything else
+    (bad type — including bool —, non-positive, over the cap) ⇒ None, so the caller falls back
+    to its default. This bounds how long a hung tool can be held open, author-supplied or not."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if 1 <= value <= _TIMEOUT_CAP else None
 
 
 def _technique_from_dict(entry: dict) -> Technique:
@@ -45,6 +58,7 @@ def _technique_from_dict(entry: dict) -> Technique:
         success_signal=entry.get("success_signal", ""),
         provided_by=entry.get("provided_by", "builtin"),
         opens_session=entry.get("opens_session", False),
+        timeout_s=_coerce_timeout(entry.get("timeout_s")),
     )
 
 

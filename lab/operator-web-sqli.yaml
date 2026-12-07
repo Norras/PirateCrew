@@ -1,0 +1,20 @@
+# PirateCrew lab OPERATOR template - SQL injection test on a discovered web vector.
+#
+# Runs once per vector (url-param) reported by the web exploration phase; {path} and
+# {param} come from the vector, the host is always {target}.
+#
+# v1 handles GET vectors only (the {method} placeholder is available but this template
+# does not use it; a POST template would need quoted --data, rejected by shell_metachar).
+#
+# To enable it - the operator arsenal stays LOCAL (catalog/operator/*.yaml is not versioned):
+#     cp lab/operator-web-sqli.yaml catalog/operator/web-sqli.yaml
+- id: web.sqli_vector
+  name: SQL injection test on a discovered URL parameter
+  domain: web
+  service: http
+  requires: [vector]
+  tool: sqlmap
+  command_template: "sqlmap -u http://{target}:{port}/{path} -p {param} --batch"
+  success_signal: ""
+  provided_by: operator
+  opens_session: false

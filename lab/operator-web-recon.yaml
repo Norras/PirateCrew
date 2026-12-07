@@ -1,0 +1,111 @@
+# ============================================================================
+# OPERATOR ARSENAL — web & TLS enumeration (HTTPS). LAB REFERENCE COPY.
+#
+# Versioned reference (like lab/operator-smb.yaml). The operator arsenal itself
+# stays LOCAL and gitignored; to use this one:
+#     cp lab/operator-web-recon.yaml catalog/operator/web-recon.yaml
+#
+# Each entry does two things:
+#   (1) its `tool` joins the TRUSTED allowlist (_trusted_allow_set), so the ReAct
+#       agent may ALSO invoke that binary when it adapts a builtin/llm technique;
+#   (2) it runs ONCE per host as a deterministic baseline (verbatim, no LLM).
+#
+# All templates use only {target}/{port} (always fillable) and are declared on
+# service: https. The stocked lab now serves HTTPS on 443 (lab/start.sh), so
+# these techniques have a target there.
+#
+# EXECUTION CONTEXT (corrected): a mission command does NOT run as root. It runs
+# under SUDO_UID — the `kali` user — after the netns helper drops privileges
+# (offense/netns.py). So a path readable only by root (mode 700 /root/...) is
+# NOT readable by the command: see web.vuln_nuclei below.
+#
+# DEADLINE: each entry may set `timeout_s` (seconds, validated to [1, 600] by the
+# loader; absent ⇒ 120 s default). A command killed at its deadline is reported
+# with status "timeout" (honest — chantier B), NOT "done" and NOT "error". It is
+# recorded in the mission ledger (loop-safe: NOT retried this mission), and becomes
+# replannable only on a fresh relaunch — unlike a missing tool, which is never
+# ledger-marked. Keep a tool's own internal cap (-maxtime) comfortably BELOW
+# timeout_s so its buffered output is flushed before the kill.
+#
+# A tool that is not installed reports "blocked_missing_tool" (replannable after
+# you install it) — never a crash.
+# ============================================================================
+
+- id: web.fingerprint_whatweb
+  name: Web stack fingerprint (whatweb)
+  domain: web
+  service: https
+  requires: []
+  tool: whatweb
+  command_template: "whatweb https://{target}:{port}/"
+  success_signal: ""
+  provided_by: operator
+
+- id: web.tls_audit_sslscan
+  name: TLS/cipher audit (sslscan)
+  domain: web
+  service: https
+  requires: []
+  tool: sslscan
+  command_template: "sslscan {target}:{port}"
+  success_signal: "Accepted"
+  provided_by: operator
+
+# -noninteractive: no interactive console (it would wait on stdin). -maxtime 240
+# well under timeout_s 300 so partial results flush before the deadline kill.
+- id: web.content_ffuf
+  name: Content discovery (ffuf)
+  domain: web
+  service: https
+  requires: []
+  tool: ffuf
+  command_template: "ffuf -u https://{target}:{port}/FUZZ -w /usr/share/wordlists/dirb/common.txt -mc 200,204,301,302,307,401,403 -t 40 -maxtime 240 -noninteractive"
+  success_signal: "Status:"
+  provided_by: operator
+  timeout_s: 300
+
+- id: web.dir_gobuster
+  name: Directory enumeration (gobuster)
+  domain: web
+  service: https
+  requires: []
+  tool: gobuster
+  command_template: "gobuster dir -u https://{target}:{port}/ -w /usr/share/wordlists/dirb/common.txt -t 40 -k --timeout 10s"
+  success_signal: "Status:"
+  provided_by: operator
+
+# NOISY (thousands of requests) — authorized, but loud for an IDS. -nointeractive
+# so it never waits on stdin. (-nolookup disables DNS lookups — a diagnosis knob
+# for the "no resolver in the namespace" hypothesis, left OFF until confirmed.)
+- id: web.scan_nikto
+  name: Web server misconfig scan (nikto)
+  domain: web
+  service: https
+  requires: []
+  tool: nikto
+  command_template: "nikto -h https://{target}:{port}/ -maxtime 240s -nointeractive"
+  success_signal: "+ "
+  provided_by: operator
+  timeout_s: 300
+
+# ENABLED — templated CVE/vuln scanning. Needs nuclei INSTALLED + templates
+# fetched once AS THE MISSION USER (kali), not root:
+#     nuclei -update-templates            # as kali, outside the mission (netns blocks egress)
+# The template dir must be readable by the kali uid — point -t at kali's own,
+# NOT /root/.local/... (mode 700 root, unreadable under SUDO_UID). -duc disables
+# the egress update check (the netns blocks it anyway).
+# SUCCESS SIGNAL: "] [" — a nuclei result line carries several bracket groups
+# (e.g. [template-id] [protocol] [severity]); the tool's own banner lines
+# ([FTL]/[INF]/[WRN]) carry a single group, so "[" alone would mark a run that
+# scanned nothing as a success. -nc drops the colour codes so the bracket match
+# stays reliable.
+- id: web.vuln_nuclei
+  name: Templated vuln scan (nuclei)
+  domain: web
+  service: https
+  requires: []
+  tool: nuclei
+  command_template: "nuclei -u https://{target}:{port} -duc -silent -nc -severity high,critical -rl 80 -timeout 5 -t /home/kali/.local/nuclei-templates"
+  success_signal: "] ["
+  provided_by: operator
+  timeout_s: 300
