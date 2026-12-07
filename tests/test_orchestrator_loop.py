@@ -28,6 +28,77 @@ def test_author_model_configurable_via_env(monkeypatch):
     assert o._author_model_name() == "claude-opus-4-8"
 
 
+# --------------------------------------------------------------------------- #
+# D1 / Task 6: per-mission work dir armed 0700, non-fatal on failure (P8)
+# --------------------------------------------------------------------------- #
+def test_enter_mission_workdir_creates_0700_and_arms(tmp_path, monkeypatch):
+    import os
+    import stat
+    import orchestrator
+    import offense.netns as netns
+    from state import mission_io
+    monkeypatch.setattr(mission_io, "MISSIONS_ROOT", tmp_path)
+    try:
+        orchestrator._enter_mission_workdir("m-1")
+        wd = tmp_path / "m-1" / "work"
+        assert wd.is_dir()
+        assert stat.S_IMODE(os.stat(wd).st_mode) == 0o700
+        # The ambient is the bare mission id; the helper rebuilds <repo>/missions/<id>/work
+        # itself from its own PROT. Arming a full path would hit the helper's `*/*` refusal.
+        assert netns.get_mission_workdir() == "m-1"
+    finally:
+        netns.set_mission_workdir(None)
+
+
+def test_enter_mission_workdir_non_fatal_on_oserror(tmp_path, monkeypatch, capsys):
+    # P8: if the scratch dir cannot be created, the ambient stays None (repository fully
+    # read-only) and the mission continues — never a raised exception.
+    import orchestrator
+    import offense.netns as netns
+    from state import mission_io
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a dir")              # mkdir(parents=True) under a FILE → OSError
+    monkeypatch.setattr(mission_io, "MISSIONS_ROOT", blocker)
+    netns.set_mission_workdir("stale")
+    try:
+        orchestrator._enter_mission_workdir("m-1")
+        assert netns.get_mission_workdir() is None
+        assert "[MISSION] warning" in capsys.readouterr().out   # F4: the operator is told why
+    finally:
+        netns.set_mission_workdir(None)
+
+
+# --------------------------------------------------------------------------- #
+# D1 / Task 7: the writable working directory is announced to author and agent (point 8)
+# --------------------------------------------------------------------------- #
+def test_author_context_mentions_writable_working_directory():
+    # F4: the note is added ONLY when a work dir is armed; when the repo is fully read-only
+    # (no armed dir), it must be absent so the author is not told of a dir it cannot use.
+    import orchestrator
+    import offense.netns as netns
+    from state.world_model import WorldModel
+    wm = WorldModel(scope=Scope.from_lines(["10.10.10.0/24"]))
+    wm.add_service("10.10.10.5", 445, name="smb")
+    netns.set_mission_workdir(None)
+    try:
+        assert "working directory" not in orchestrator._author_context(wm, "smb", allow={"smbclient"})
+        netns.set_mission_workdir("m-1")
+        assert "working directory" in orchestrator._author_context(wm, "smb", allow={"smbclient"})
+    finally:
+        netns.set_mission_workdir(None)
+
+
+def test_react_context_wires_working_directory_note():
+    # The ReAct agent context is an inline f-string in node_execute (not independently
+    # invokable); assert the shared note names the cwd and is wired in, guarded by the armed state.
+    import inspect
+    import orchestrator
+    assert "working directory" in orchestrator._WORKDIR_NOTE
+    src = inspect.getsource(orchestrator.node_execute)
+    assert "_WORKDIR_NOTE" in src
+    assert "get_mission_workdir" in src          # F4: added only when a work dir is armed
+
+
 def test_route_finishes_on_cycle_cap():
     assert route_after_integrate({"cycle": 6, "max_cycles": 6}) == "finish"
 

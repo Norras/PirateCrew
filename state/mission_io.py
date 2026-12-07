@@ -23,6 +23,13 @@ def mission_dir(mission_id: str, root: Path | None = None) -> Path:
     return Path(root) / mission_id
 
 
+def work_dir(mission_id: str, root: Path | None = None) -> Path:
+    """Per-mission writable scratch dir: `missions/<id>/work`. The repository is otherwise
+    mounted read-only inside the namespace (D1); the orchestrator creates this 0700 and hands
+    it to the helper as the command's cwd so a tool has exactly one place it may write."""
+    return mission_dir(mission_id, root) / "work"
+
+
 def save_world(world, mission_id: str, root: Path | None = None) -> Path:
     """Write the WorldModel to world.json and return the path."""
     d = mission_dir(mission_id, root)

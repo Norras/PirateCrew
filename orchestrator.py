@@ -181,6 +181,25 @@ def resume_with_authorization(prev_thread_id: str, host: str, target: str) -> st
     return new_id
 
 
+def _enter_mission_workdir(mission_id: str) -> None:
+    """Create the per-mission writable scratch dir (0700) and arm it as the ambient work dir the
+    netns helper mounts for this mission's commands (D1). P8: if it cannot be created, the ambient
+    stays None — the repository is then fully read-only and the mission still runs (never fatal)."""
+    try:
+        wd = mission_io.work_dir(mission_id)
+        wd.mkdir(parents=True, exist_ok=True)
+        os.chmod(wd, 0o700)
+        # Arm the BARE id: the helper rebuilds <repo>/missions/<id>/work from its own PROT and
+        # this validated id. A full path would be refused (not a bare name).
+        offense.netns.set_mission_workdir(mission_id)
+    except OSError as exc:
+        # F4: tell the operator, or a mission runs with a fully read-only repo and no clue why
+        # its tools cannot write their output.
+        print(f"[MISSION] warning: scratch dir unavailable ({exc}); the repository stays fully "
+              "read-only for this mission's commands.")
+        offense.netns.set_mission_workdir(None)
+
+
 def _last_mission_after(prev: tuple, mission_id: str, target: str) -> tuple:
     """(id, target) of the last MISSION after a REPL turn. A turn with no mission
     world (question, RAG, code analysis) does not replace the previous one:
@@ -1615,6 +1634,14 @@ def _rag_for_author(service: str, search=None) -> str:
         return ""
 
 
+# D1 point 8: one factual sentence, shared by the author context and the agent ReAct context,
+# telling the LLM the command's cwd is a writable per-mission scratch dir (the rest of the
+# repository is read-only in the namespace). "working directory" is the stable keyword.
+_WORKDIR_NOTE = ("The command's current working directory is a writable per-mission scratch "
+                 "directory (the rest of the project is read-only), so a tool writing output "
+                 "may use a relative path there.")
+
+
 def _author_context(world: WorldModel, service: str, extra: str = "", allow=()) -> str:
     """Real mission context for the LLM author of a technique on `service`.
 
@@ -1652,6 +1679,8 @@ def _author_context(world: WorldModel, service: str, extra: str = "", allow=()) 
                  + (", ".join(allowed) if allowed else "none")
                  + ". Shells/interpreters/wrappers (bash, python, nc, ...) are NEVER executable; "
                  "a tool not on this list is refused until the operator authorises it.")
+    if offense.netns.get_mission_workdir() is not None:   # F4: only when a work dir is armed
+        lines.append(_WORKDIR_NOTE)
     _declined = sorted({e.get("tool", "") for e in world.evidence
                         if e.get("kind") == "tool_allow_declined" and e.get("tool")})
     if _declined:
@@ -2096,11 +2125,14 @@ def node_execute(state: MissionState, config):
         off_tool = make_run_offensive_command_tool(world, tech, task["host"], port, creds,
                                                    _ctx, allow, state=off_state)
         start = tech.command_template or ""   # template (placeholders), never a rendered secret
+        # F4: announce the scratch dir only when one is armed (else the repo is fully read-only).
+        _wd_note = f"{_WORKDIR_NOTE} " if offense.netns.get_mission_workdir() is not None else ""
         ctx = (f"OBJECTIVE: run the technique '{tech.id}' ({tech.name}) on "
                f"{task['host']}:{port} / service {task['service']}, WITHIN the scope. "
                f"Expected tool: {tech.tool or '(provided tools)'}. "
                f"Executable binaries (allowlist): {', '.join(_announced_binaries(allow)) or '(none)'}; "
                "shells/interpreters/wrappers are never allowed. "
+               f"{_wd_note}"
                f"Applicable CREDS: {[c.principal for c in creds] or 'none'}. "
                f"RAG: {(state.get('rag_context') or '')[:800]}. "
                "Use run_offensive_command, whose `command` is a TEMPLATE; start from "
@@ -2717,6 +2749,7 @@ if __name__ == "__main__":
                 "final_response": "",
             }
 
+            _enter_mission_workdir(mission_id)
             result = {}
             try:
                 result = drive_mission(master_orchestrator.invoke, config, initial_state)
@@ -2746,6 +2779,9 @@ if __name__ == "__main__":
                                 print(f"  - {_c}")
                     except Exception as exc:
                         print(f"[MISSION] warning: RAG promotion preparation failed ({type(exc).__name__})")
+                # D1: disarm the per-mission work dir — the repository is fully read-only again
+                # until the next mission arms its own dir.
+                offense.netns.set_mission_workdir(None)
             # Last known MISSION (a turn without a mission does not replace it).
             _last_mission_id, _last_target = _last_mission_after(
                 (_last_mission_id, _last_target), mission_id, target)

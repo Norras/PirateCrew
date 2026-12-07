@@ -81,6 +81,22 @@ sudo python -m offense.netns down
   (`/usr/local/sbin/pc-netns-exec`) and a sudoers rule limited to that script; the command
   then runs with **your** privileges, not as root. `up` enables
   `net.ipv4.ip_forward`, which `down` does not reset.
+- **The project is read-only while a command runs.** The command sees the repository
+  bind-mounted read-only, in a private mount and PID namespace, so a tool cannot alter
+  `scope.txt`, the operator allowlist, the code, the venv or `audit.log`. Each mission gets
+  one writable scratch directory, `missions/<id>/work`, which is the command's current
+  directory: a tool that writes output can drop it there with a relative path. A failed
+  isolation step refuses the command (exit `99`) and nothing runs.
+- **Under `/mnt/c` (WSL).** A case-insensitive filesystem lets a case-alias of a directory slip
+  past a per-path read-only mount, so there the **whole mount** holding the repository is remounted
+  read-only (in the private namespace only): a mission command cannot write anywhere on `C:` outside
+  its work dir. That work dir stays writable, though drvfs reports its mode as `0777` (it ignores
+  `chmod`). The guarantee assumes the command runs as a normal user — the `sudo` path drops to your
+  uid; a command run as root (uid `0`) keeps the capability to remount and is outside it. A
+  repository on a Linux filesystem (e.g. `~`) is unaffected: the per-path read-only bind suffices.
+- **A stale helper is refused.** If the installed `pc-netns-exec` no longer matches the code
+  (two trees, or an `up` run from an older one), commands are refused until you reinstall it
+  with `sudo python -m offense.netns up` — a command never runs without the current isolation.
 - **DNS closed by default** in the namespace (`/etc/hosts` stays visible); services of the
   machine itself (loopback, local IPs) are unreachable; IPv6 is disabled.
 - **A `127.0.0.1` scope is therefore unreachable through this path**: inside the namespace,

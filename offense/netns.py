@@ -17,6 +17,7 @@ import ipaddress
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -68,6 +69,80 @@ _SUDO_USER_RE = re.compile(r"^[a-z_][a-z0-9_-]*$")
 #   under /run/WSL: they are masked by an empty tmpfs, inside the private
 #   mount namespace that `ip netns exec` creates (nothing changes for the rest
 #   of the system), before dropping privileges. Masking impossible: code 98.
+# - D1: inside that private mount namespace, the repository root (the current
+#   directory under the launch-from-root invariant) is bind-remounted read-only,
+#   so a tool cannot write to scope.txt, the allowlist, the code, the venv, the
+#   logs or the state; the command then runs in a private PID namespace with a
+#   fresh /proc, isolating its processes. A single refusal code 99 covers every
+#   step of this isolation (cwd is /, repo not made read-only, processes not
+#   isolated). An exec cannot report its own failure, so a probe runs the whole
+#   isolation chain on `true` first and refuses 99 if it fails.
+
+# PID-1 script of the private PID namespace: unshare/setpriv exec THIS waiting shell,
+# which runs the command and exits with its status. `timeout` must NOT be PID 1 (on recent
+# coreutils it fails before exec), so a plain shell is PID 1 and `timeout` runs as its
+# child — the 124/137/126/127 exit codes then reach run_isolated unchanged.
+_PID1_SCRIPT = '"$@"; exit $?'
+
+# Validation of the optional `--workdir <id>` directive (D1 / R3), run as a child `sh -c` with
+# PROT and SUDO_UID passed EXPLICITLY (D1 §12.5: PROT is not exported, and the authoritative
+# identity is $uid — 0 when SUDO_UID is absent, not the ambient env var). Isolated as its own
+# fragment so the suite can exercise it WITHOUT root on temp dirs (P5). On success it prints the
+# canonical work-dir path; a bad id, a non-canonical path (symlink component), a missing dir or a
+# wrong owner is refused 99. Each refusal keeps the leading `pc-netns-exec:` prefix.
+_VALIDATE_WORKDIR = """id="${1:-}"
+[ -n "${PROT:-}" ] || { echo "pc-netns-exec: workdir PROT unset" >&2; exit 99; }
+[ -n "$id" ] || { echo "pc-netns-exec: workdir id empty" >&2; exit 99; }
+case "$id" in
+    */*|.|..) echo "pc-netns-exec: workdir id is not a bare name" >&2; exit 99 ;;
+esac
+case "$id" in
+    *[!A-Za-z0-9._-]*) echo "pc-netns-exec: workdir id has illegal characters" >&2; exit 99 ;;
+esac
+dir="$PROT/missions/$id/work"
+real=$(realpath -e "$dir" 2>/dev/null) || { echo "pc-netns-exec: workdir missing" >&2; exit 99; }
+[ "$real" = "$dir" ] || { echo "pc-netns-exec: workdir not canonical" >&2; exit 99; }
+owner=$(stat -c %u "$dir" 2>/dev/null) || { echo "pc-netns-exec: workdir unstatable" >&2; exit 99; }
+[ "$owner" = "${SUDO_UID:-0}" ] || { echo "pc-netns-exec: workdir not owned by caller" >&2; exit 99; }
+printf '%s' "$dir"
+"""
+
+# Body run inside the namespace (its own `sh -c`), after the 96/97 guard. In order: mask
+# WSL interop (98); refuse if the protected cwd is `/` (99, R4); bind-remount the repository
+# root (the cwd) read-only (99 if impossible), and on a case-insensitive fs the whole mount
+# holding it too (99 if impossible, F1); probe the full isolation chain on `true` and
+# refuse 99 if it fails (an exec cannot report its own failure); then exec the command in a
+# private PID namespace, privileges dropped by setpriv. Every prep command discards its own
+# stderr so a refusal keeps the leading `pc-netns-exec:` prefix run_isolated scans for.
+_INNER_BODY = """uid="$1"
+gid="$2"
+shift 2
+refuse() { echo "pc-netns-exec: $1" >&2; exit "$2"; }
+if [ -d /run/WSL ]; then
+    mount -t tmpfs -o ro,nosuid,nodev,noexec tmpfs /run/WSL 2>/dev/null || refuse "WSL interop cannot be masked" 98
+fi
+PROT=$(pwd -P)
+[ "$PROT" != "/" ] || refuse "protected dir is /" 99
+{ mount --bind "$PROT" "$PROT" && mount -o remount,ro,bind "$PROT" && cd "$PROT"; } 2>/dev/null || refuse "repository not made read-only" 99
+# F1: a case-insensitive fs (drvfs/9p under /mnt/c) attaches the ro bind above to ONE spelling, so a
+# case-alias of a dir stays writable. Remount the WHOLE mount that holds the repo read-only -- every
+# alias goes through it. MUST be remount,ro,bind: without `bind` the flag would hit the machine-wide
+# fs. A case-sensitive type (the allowlist) needs none of this; the per-path bind already covers it.
+fstype=$(stat -f -c %T "$PROT" 2>/dev/null)
+case "$fstype" in
+    ext2/ext3|xfs|btrfs|tmpfs|overlayfs) : ;;
+    *) mnt=$(stat -c %m "$PROT" 2>/dev/null)
+       { [ -n "$mnt" ] && [ "$mnt" != "/" ] && mount -o remount,ro,bind "$mnt"; } 2>/dev/null || refuse "repository mount not made read-only" 99 ;;
+esac
+if [ "${1:-}" = "--workdir" ]; then
+    work=$(PROT="$PROT" SUDO_UID="$uid" /bin/sh -c @@VALIDATE@@ pc-workdir "${2:-}") || exit "$?"
+    { mount --bind "$work" "$work" && mount -o remount,rw,nosuid,nodev,noexec,bind "$work" && cd "$work" && [ "$(pwd -P)" = "$work" ]; } 2>/dev/null || refuse "workdir not made writable" 99
+    shift 2
+fi
+unshare --pid --fork --kill-child --mount-proc setpriv --pdeathsig KILL --reuid "$uid" --regid "$gid" --init-groups -- /bin/sh -c @@PID1@@ pc-init true >/dev/null 2>&1 || refuse "processes not isolated" 99
+exec unshare --pid --fork --kill-child --mount-proc setpriv --pdeathsig KILL --reuid "$uid" --regid "$gid" --init-groups -- /bin/sh -c @@PID1@@ pc-init "$@"
+""".replace("@@PID1@@", shlex.quote(_PID1_SCRIPT)).replace("@@VALIDATE@@", shlex.quote(_VALIDATE_WORKDIR))
+
 HELPER_SCRIPT = """#!/bin/sh
 # Installed by `python -m offense.netns up`. Do not edit by hand.
 set -eu
@@ -89,19 +164,8 @@ USER="$(getent passwd "$uid" | cut -d: -f1)"
 HOME="$(getent passwd "$uid" | cut -d: -f6)"
 LOGNAME="$USER"
 export HOME USER LOGNAME
-exec ip netns exec pc-offense /bin/sh -c '
-uid="$1"
-gid="$2"
-shift 2
-if [ -d /run/WSL ]; then
-    mount -t tmpfs -o ro,nosuid,nodev,noexec tmpfs /run/WSL || {
-        echo "pc-netns-exec: WSL interop cannot be masked" >&2
-        exit 98
-    }
-fi
-exec setpriv --reuid "$uid" --regid "$gid" --init-groups -- "$@"
-' pc-netns-exec "$uid" "$gid" "$@"
-"""
+exec ip netns exec pc-offense /bin/sh -c @@INNER@@ pc-netns-exec "$uid" "$gid" "$@"
+""".replace("@@INNER@@", shlex.quote(_INNER_BODY))
 
 
 class NetnsError(Exception):
@@ -339,13 +403,38 @@ def _is_root() -> bool:
     return getattr(os, "geteuid", lambda: -1)() == 0
 
 
-def wrap(argv: list[str]) -> list[str]:
+# Per-mission writable work dir (D1): None = repository fully read-only (the strict default).
+# run_isolated reads it and passes it to wrap for the tool exec ONLY; the orchestrator sets it
+# per mission and clears it in a finally. Module state, like _spawn / _clock.
+_mission_workdir: str | None = None
+
+
+def set_mission_workdir(mission_id: str | None) -> None:
+    """Arm (None clears) the per-mission work dir for the next run_isolated calls: the BARE
+    mission id. The helper rebuilds the path as <repo>/missions/<id>/work from its OWN PROT and
+    this validated id — a caller-supplied full path is refused (it is not a bare name)."""
+    global _mission_workdir
+    _mission_workdir = mission_id
+
+
+def get_mission_workdir() -> str | None:
+    """The armed mission id (bare name), or None when the repository must stay fully read-only."""
+    return _mission_workdir
+
+
+def wrap(argv: list[str], work_dir: str | None = None) -> list[str]:
     """Prefix `argv` so it runs in the namespace via the helper script
     (`sudo -n` if the process is not root: never a password prompt).
     `sudo` is called by its absolute path: a mission's PATH often starts
-    with a directory writable by the user (venv/bin)."""
+    with a directory writable by the user (venv/bin).
+
+    With `work_dir` set, a `--workdir <id>` directive is inserted right after the helper path,
+    ahead of the command: the helper validates and mounts `<repo>/missions/<id>/work` writable
+    and runs the command there. Without it the repository stays fully read-only. The directive
+    is never added on the `--check` path (that caller passes no `work_dir`)."""
     prefix = [] if _is_root() else ["/usr/bin/sudo", "-n"]
-    return [*prefix, HELPER_PATH, *argv]
+    directive = ["--workdir", work_dir] if work_dir is not None else []
+    return [*prefix, HELPER_PATH, *directive, *argv]
 
 
 def _element_networks(elem) -> list[ipaddress.IPv4Network]:
@@ -408,6 +497,42 @@ def verify(scope: Scope, run=None) -> None:
             f"not match the active scope ({', '.join(map(str, expected))}) — {_UP_HINT}.")
 
 
+def _read_installed_helper(path: str) -> str:
+    """Raw text of the installed helper (LF preserved), for the freshness check."""
+    with open(path, encoding="utf-8", newline="") as fh:
+        return fh.read()
+
+
+def assert_helper_current(read=None) -> None:
+    """Refuse if the installed helper differs from HELPER_SCRIPT (D1 / R2).
+
+    Code and installed helper can drift (two trees, an `up` run from the old one). With new
+    code and an old helper, a command would run WITHOUT the read-only / PID isolation and
+    without saying so. Fail-closed: compared on every run_isolated call; any difference or an
+    unreadable file raises NetnsError (nothing runs). `read` is injectable for the tests."""
+    read = read or _read_installed_helper
+    try:
+        installed = read(HELPER_PATH)
+    except OSError as exc:
+        raise NetnsError(f"Helper script unreadable ({exc}) — {_UP_HINT}.") from exc
+    if installed != HELPER_SCRIPT:
+        raise NetnsError(f"Installed helper is out of date — {_UP_HINT}.")
+
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _cwd_is_repo_root(root: str | None = None) -> bool:
+    """True iff the current working directory IS the repository root (D1 / F3). `run_isolated`
+    refuses otherwise: the read-only bind protects whatever `pwd -P` turns out to be, and scope.txt
+    and the operator allowlist are read relative to the cwd — a cwd elsewhere would leave the real
+    repository writable, silently. Root is injectable for the tests."""
+    try:
+        return os.path.samefile(os.getcwd(), root or _REPO_ROOT)
+    except OSError:
+        return False
+
+
 def run_isolated(argv: list[str], timeout: int = 120) -> str:
     """Run `argv` in the filtered namespace, after verifying the scope.
 
@@ -424,6 +549,10 @@ def run_isolated(argv: list[str], timeout: int = 120) -> str:
     if scope is None:
         raise NetnsError("No active scope: execution refused.")
     verify(scope)
+    assert_helper_current()   # R2: refuse a stale installed helper — nothing runs
+    if not _cwd_is_repo_root():   # F3: the ro protection and scope.txt are relative to the cwd
+        raise NetnsError("Execution refused: launch from the repository root "
+                         "(the read-only protection and scope.txt are relative to it).")
     from tools.registry import _run_rc  # lazy: avoids an import cycle
     # What follows runs AFTER the helper script drops privileges:
     # - `env PATH=...` gives the tool the mission's PATH back (sudo reset it),
@@ -434,12 +563,14 @@ def run_isolated(argv: list[str], timeout: int = 120) -> str:
     inner = ["env", f"PATH={os.environ.get('PATH') or _DEFAULT_PATH}",
              "timeout", "-k", "5", str(int(timeout)), *argv]
     t0 = _clock()
-    code, out = _run_rc(wrap(inner), timeout + 15)
+    code, out = _run_rc(wrap(inner, work_dir=get_mission_workdir()), timeout + 15)
     elapsed = _clock() - t0
     if out.startswith(_HELPER_REFUSAL):
-        # Namespace or filter vanished between verification and execution: the
-        # helper script refused, nothing ran — a block, not tool output.
-        raise NetnsError(f"{out} — {_UP_HINT}.")
+        # The helper refused, nothing ran — a block, not tool output. `up` reinstalls a missing
+        # namespace (96) or filter (97), so the retry hint belongs there; a failed mask (98) or
+        # isolation step (99) is not fixed by `up`, so the hint is omitted for those (O2 §15.4).
+        hint = f" — {_UP_HINT}." if code in (96, 97) else ""
+        raise NetnsError(f"{out}{hint}")
     if code in (124, 137) and elapsed >= int(timeout):
         # GNU `timeout -k 5` killed the tool at the deadline (124 = TERM, 137 = KILL after -k)
         # AND the deadline really elapsed: an honest timeout — not a tool result, not a block.

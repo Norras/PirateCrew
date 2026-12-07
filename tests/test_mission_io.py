@@ -20,6 +20,13 @@ def test_save_world_writes_json(tmp_path):
     assert data["credentials"][0]["secret"] == "pw123"
 
 
+def test_work_dir_is_under_mission_dir(tmp_path):
+    # D1: the per-mission writable scratch dir lives inside the mission dir, under `missions/`
+    # (already gitignored). The orchestrator creates it 0700 and passes it to the helper.
+    assert mission_io.work_dir("scope-20261207-120000", root=tmp_path) == \
+        tmp_path / "scope-20261207-120000" / "work"
+
+
 def test_gitignore_excludes_missions():
     gi = (Path(__file__).resolve().parent.parent / ".gitignore").read_text(encoding="utf-8")
     assert "missions/" in gi

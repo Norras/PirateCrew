@@ -23,6 +23,12 @@ def test_author_rejects_unparseable_output():
     assert author.author_technique("smb", "ctx", llm_invoke=lambda p: "sorry, I cannot") is None
 
 
+def test_build_author_prompt_does_not_duplicate_working_directory_note():
+    # F4 / §13.8: the working-directory note reaches the author via `context` (_author_context),
+    # not a second copy in the prompt body — the sensitive author prompt stays free of it.
+    assert "working directory" not in author.build_author_prompt("smb", "mission context")
+
+
 def test_author_reports_a_guardrail_rejection_to_the_caller():
     # The caller (the mission) feeds rejections back to the author's next attempt;
     # without it the author resubmits the same rejected template at every turn.
