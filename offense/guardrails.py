@@ -361,3 +361,69 @@ def evaluate(rendered: str) -> tuple[str, str] | None:
     if bad:
         return ("blocked_out_of_scope", ", ".join(bad))
     return None
+
+
+# --- Binary allowlist (agentic executor only; NOT part of evaluate()) -------------------------
+
+INTERPRETERS_DENY: frozenset[str] = frozenset({
+    "bash", "sh", "zsh", "dash", "ash", "fish",
+    "python", "python2", "python3", "perl", "ruby", "php", "lua", "node", "nodejs",
+    "env", "sudo", "doas", "timeout", "nice", "stdbuf", "xargs", "busybox", "script",
+    "nc", "ncat", "socat", "ssh",
+    "su", "pkexec", "nsenter", "setsid", "nohup", "runuser", "chroot", "unshare", "time",
+    "watch", "flock", "ionice", "taskset", "proxychains", "proxychains4", "strace", "ltrace",
+    "expect", "faketime", "torsocks", "torify", "rlwrap", "setarch", "catchsegv",
+    "awk", "gawk", "mawk", "find", "tar", "zip", "rsync", "tclsh", "wish", "rscript",
+    "pwsh", "powershell", "cmd", "java", "jshell", "groovy", "deno", "bun", "dotnet", "go",
+    "irb", "pry", "git", "gdb", "vim", "vi", "less", "more", "man",
+    "ksh", "csh", "tcsh", "mksh", "rbash",
+})
+
+_VERSIONED_INTERP = re.compile(r"^(python|perl|ruby|php|lua|node)[0-9][0-9._\-]*$")
+_VERSIONED_SHELL = re.compile(r"^(sh|bash|zsh|dash|ash|fish)[\d.\-]*$")
+_TRUSTED_BIN_PREFIXES = ("/usr/bin/", "/usr/local/bin/", "/bin/", "/usr/sbin/", "/sbin/")
+
+
+def _argv0(rendered: str) -> str | None:
+    try:
+        argv = tokenize_argv(rendered)
+    except GuardrailError:
+        return None
+    return argv[0] if argv else None
+
+
+def binary_of(rendered: str) -> str | None:
+    """Lowercase basename of argv[0], or None if unparsable/empty. Never raises."""
+    try:
+        a0 = _argv0(rendered)
+    except Exception:
+        return None
+    if not a0:
+        return None
+    return a0.rpartition("/")[2].rpartition("\\")[2].lower() or None
+
+
+def binary_allowed(rendered: str, allow) -> tuple[bool, str]:
+    """(ok, binary name) or (False, structural reason). Deny list wins over `allow`."""
+    try:
+        a0 = _argv0(rendered)
+        if not a0:
+            return (False, "unparsable or empty command")
+        if "/" in a0 or "\\" in a0:
+            if (not a0.startswith(_TRUSTED_BIN_PREFIXES) or "\\" in a0
+                    or ".." in a0.split("/")):
+                return (False, "path not allowed: use a bare binary name or a trusted system path")
+        raw = a0.rpartition("/")[2]
+        if not raw.isascii():
+            return (False, "non-ascii binary name")
+        b = raw.lower()
+        if not b:
+            return (False, "unparsable or empty command")
+        if (b in INTERPRETERS_DENY or _VERSIONED_INTERP.match(b)
+                or _VERSIONED_SHELL.match(b)):
+            return (False, f"interpreter/shell/wrapper not allowed: {b}")
+        if b not in {a.lower() for a in allow}:
+            return (False, f"binary not in catalog allowlist: {b}")
+        return (True, b)
+    except Exception:
+        return (False, "invalid allowlist")

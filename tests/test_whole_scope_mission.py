@@ -15,11 +15,11 @@ def _capture_agent(monkeypatch, raw="OK (fake)"):
         content = raw
 
     class _FakeAgent:
-        def invoke(self, payload):
+        def invoke(self, payload, config=None):
             calls.append({"query": payload["messages"][0][1]})
             return {"messages": [_Msg()]}
 
-    def _build(domain, world=None, mission_context=""):
+    def _build(domain, world=None, mission_context="", **_kw):
         calls.append({"ctx": mission_context})
         return _FakeAgent()
 

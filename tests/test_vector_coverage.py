@@ -89,7 +89,7 @@ def _world(host="10.0.0.1", scope="10.0.0.1/32", port=80, name="http"):
 
 
 class _Stub:
-    def invoke(self, _msgs):
+    def invoke(self, _msgs, config=None):
         return {"messages": [type("M", (), {"content": "ok"})()]}
 
 
@@ -114,7 +114,7 @@ def test_explore_agent_exception_traced_in_evidence_and_returned():
     w = _world()
 
     class _Raise:
-        def invoke(self, _msgs): raise RuntimeError("boom")
+        def invoke(self, _msgs, config=None): raise RuntimeError("boom")
 
     done = explore_services(w, make_agent=lambda *a: _Raise())
     assert done == [("10.0.0.1", 80, "http")]
@@ -128,7 +128,7 @@ def test_explore_agent_returning_empty_dict_is_captured():
     w = _world()
 
     class _Empty:
-        def invoke(self, _msgs): return {}     # result["messages"] -> KeyError
+        def invoke(self, _msgs, config=None): return {}     # result["messages"] -> KeyError
 
     done = explore_services(w, make_agent=lambda *a: _Empty())
     assert done == [("10.0.0.1", 80, "http")]
@@ -145,10 +145,10 @@ def test_node_recon_and_node_integrate_both_call_explore_services(monkeypatch, t
         content = "OK (fake)"
 
     class _Fake:
-        def invoke(self, _): return {"messages": [_Msg()]}
+        def invoke(self, _, config=None): return {"messages": [_Msg()]}
 
     monkeypatch.setattr("agents.dynamic_agent.build_task_agent",
-                        lambda domain, world=None, mission_context="": _Fake())
+                        lambda domain, world=None, mission_context="", **_kw: _Fake())
     monkeypatch.setattr(orch, "_host_answers", lambda h, p, timeout=1.0: False)
     monkeypatch.setattr(orch, "_icmp_answers", lambda h, timeout=1.0: False)
     monkeypatch.setattr(orch, "_udp_answers", lambda h, p, d, timeout=1.0: False)

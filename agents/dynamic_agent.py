@@ -38,17 +38,20 @@ def _build_prompt(mission_context: str = "") -> str:
     return f"{_BASE_PROMPT}\n\n=== MISSION CONTEXT ===\n{mission_context}"
 
 
-def _assemble_tools(domain: str, world=None) -> list:
+def _assemble_tools(domain: str, world=None, extra_tools=None) -> list:
     """Build the tool list: mandatory + domain (+ report_finding
-    bound to the world model if `world` is provided). Pure function, testable
-    without an LLM."""
+    bound to the world model if `world` is provided, + `extra_tools`). Pure
+    function, testable without an LLM."""
     tools = list(MANDATORY_TOOLS) + list(TOOL_CATALOG.get(domain, []))
     if world is not None:
         tools.append(make_report_finding_tool(world))
+    if extra_tools:
+        tools.extend(extra_tools)
     return tools
 
 
-def build_task_agent(domain: str, world=None, mission_context: str = ""):
+def build_task_agent(domain: str, world=None, mission_context: str = "", *,
+                     extra_tools=None, model=None):
     """Build a React agent for the given domain.
 
     domain: 'network', 'web' or 'ad'. An unknown domain gets only the
@@ -57,9 +60,10 @@ def build_task_agent(domain: str, world=None, mission_context: str = ""):
     text injected into the system prompt. Backward compatible:
     `build_task_agent("network")` still works.
     """
-    llm = ChatAnthropic(model="claude-sonnet-4-6")  # no temperature (rejected by the model)
+    # no temperature (rejected by the model)
+    llm = model if model is not None else ChatAnthropic(model="claude-sonnet-4-6")
     return create_react_agent(
         llm,
-        _assemble_tools(domain, world),
+        _assemble_tools(domain, world, extra_tools),
         prompt=_build_prompt(mission_context),
     )

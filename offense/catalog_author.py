@@ -118,27 +118,47 @@ def _well_typed(d: dict) -> bool:
 
 
 def author_technique(service: str, context: str, llm_invoke,
-                     vector_mode: bool = False, on_reject=None) -> Technique | None:
+                     vector_mode: bool = False, on_reject=None, on_fail=None) -> Technique | None:
     """Technique tagged `llm`, or None if unreadable / badly typed / template refused.
     Never raises: a failed LLM call or an unexpected response yields None.
 
     `on_reject(tech_id, reason, template)`, when given, is called ONLY when a parsed,
     well-typed proposal is turned down by a guardrail — so the caller can feed that
     rejection back into the next attempt's context and the author stops resubmitting the
-    same refused template. Unreadable / ill-typed output triggers no callback (there is
-    no template to avoid)."""
+    same refused template.
+
+    `on_fail(reason)`, when given, is called when the author yields NOTHING usable for a
+    reason OTHER than a guardrail rejection: a failed/errored LLM call (bad model id, auth,
+    API down) or an unreadable / ill-typed response. It makes a broken author model
+    DIAGNOSABLE instead of silently returning None. For one call at most one of
+    on_reject / on_fail fires."""
+    def _fail(reason):
+        if on_fail is not None:
+            try:
+                on_fail(reason)
+            except Exception:  # noqa: BLE001 - diagnostic callback is best-effort, never blocks
+                pass
+        return None
     try:
-        d = parse_technique(llm_invoke(build_author_prompt(service, context, vector_mode)))
-    except Exception:  # noqa: BLE001 - API unavailable, response without .content...: no proposal
-        return None
-    if d is None or not _well_typed(d):
-        return None
+        raw = llm_invoke(build_author_prompt(service, context, vector_mode))
+    except Exception as exc:  # noqa: BLE001 - API unavailable, bad model id, auth...: no proposal
+        return _fail(f"author call failed: {type(exc).__name__}: {exc}")
+    try:
+        d = parse_technique(raw)
+    except Exception as exc:  # noqa: BLE001 - defensive: parse is not expected to raise
+        return _fail(f"unreadable author response: {type(exc).__name__}")
+    if d is None:
+        _snip = (raw if isinstance(raw, str) else str(raw)).strip()
+        return _fail("unreadable author response (not a JSON technique)"
+                     + (f": {_snip[:200]}" if _snip else ""))
+    if not _well_typed(d):
+        return _fail("ill-typed author response: fields " + ", ".join(sorted(d)[:12]))
     d["service"] = service
     d["provided_by"] = "llm"
     try:
         tech = _technique_from_dict(d)
-    except (KeyError, TypeError):
-        return None
+    except (KeyError, TypeError) as exc:
+        return _fail(f"ill-typed technique fields: {type(exc).__name__}")
     # Authoring guardrails (defense in depth, on top of the execution-time check):
     # no metacharacter/destructive content; the target MUST be the placeholder
     # {target} (never a hard-coded value); no other literal host/IP

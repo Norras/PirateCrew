@@ -36,6 +36,45 @@ def test_author_reports_a_guardrail_rejection_to_the_caller():
     assert seen == []
 
 
+def test_author_reports_an_errored_llm_call_to_on_fail():
+    # A failed author CALL (bad model id, auth error, API down) must be VISIBLE,
+    # not swallowed into a bare None: the caller records WHY the author produced
+    # nothing (this is what makes a broken author model diagnosable).
+    seen = []
+    def boom(_p):
+        raise RuntimeError("model not found: claude-mythos-5-2")
+    t = author.author_technique("ssh", "ctx", llm_invoke=boom,
+                                on_fail=lambda reason: seen.append(reason))
+    assert t is None
+    assert len(seen) == 1 and "RuntimeError" in seen[0] and "model not found" in seen[0]
+
+
+def test_author_reports_unreadable_output_to_on_fail():
+    # Output that does not parse into a technique (e.g. a refusal in prose) is
+    # reported via on_fail, with a snippet so the operator sees what came back.
+    seen = []
+    author.author_technique("ssh", "ctx", llm_invoke=lambda p: "sorry, I can't help with that",
+                            on_fail=lambda reason: seen.append(reason))
+    assert len(seen) == 1 and "sorry, I can't help with that" in seen[0]
+
+
+def test_author_does_not_call_on_fail_on_guardrail_rejection():
+    # A guardrail rejection is reported via on_reject, NEVER via on_fail: the two
+    # outcomes are distinct and must not both fire for one call.
+    fails, rejects = [], []
+    author.author_technique("smb", "ctx", llm_invoke=lambda p: _BAD,
+                            on_reject=lambda *a: rejects.append(a),
+                            on_fail=lambda reason: fails.append(reason))
+    assert rejects and not fails
+
+
+def test_author_does_not_call_on_fail_on_success():
+    fails = []
+    t = author.author_technique("smb", "ctx", llm_invoke=lambda p: _GOOD,
+                                on_fail=lambda reason: fails.append(reason))
+    assert t is not None and fails == []
+
+
 def test_author_rejects_prose_tool_name():
     # The author sometimes fills `tool` with a prose description instead of a
     # command token (seen in a real run). Such a tool can never be on PATH, so

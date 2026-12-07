@@ -198,6 +198,119 @@ def test_node_decide_feeds_guardrail_rejections_back_to_the_author(monkeypatch):
     assert "psql -h {target} ; rm -rf /" in contexts[1]                 # what to fix, verbatim
 
 
+def test_node_decide_records_author_failure_as_evidence(monkeypatch):
+    # The author yields nothing for a NON-reject reason (errored call / unreadable output):
+    # node_decide records WHY as llm_author_failed evidence, so a broken author model (e.g.
+    # a bad id) is visible in world.json instead of only a bare llm_author_attempt.
+    import orchestrator as o
+    import offense.catalog_author as author
+    w = WorldModel(scope=Scope.from_lines(["10.0.0.0/24"]))
+    w.add_service("10.0.0.5", 5432, name="postgresql")               # no builtin
+    monkeypatch.setattr(o, "get_world", lambda tid: w)
+    monkeypatch.setattr(o, "_rag_for_author", lambda svc, search=None: "")
+
+    def fake_author(svc, ctx, invoke, **kw):
+        fail = kw.get("on_fail")
+        if fail:
+            fail("author call failed: NotFoundError: model claude-mythos-5-2 not found")
+        return None
+    monkeypatch.setattr(author, "author_technique", fake_author)
+    o.node_decide({"discovered_services": []}, {"configurable": {"thread_id": "t-fail"}})
+    fails = [e for e in w.evidence if e.get("kind") == "llm_author_failed"]
+    assert fails and fails[0]["service"] == "postgresql"
+    assert "NotFoundError" in fails[0]["reason"] and "claude-mythos-5-2" in fails[0]["reason"]
+
+
+def test_message_text_flattens_message_content():
+    # Thinking models return .content as a LIST of blocks, not a string. The author
+    # parses JSON text, so the text blocks must be concatenated; a bare string passes
+    # through, and a refusal (no blocks) yields "".
+    import orchestrator as o
+    assert o._message_text("already a string") == "already a string"
+    assert o._message_text([{"type": "thinking", "thinking": "..."},
+                            {"type": "text", "text": '{"id":"x"}'}]) == '{"id":"x"}'
+    assert o._message_text([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]) == "ab"
+    assert o._message_text([]) == ""
+
+
+def test_node_decide_labels_a_safety_refusal(monkeypatch):
+    # A served model that returns empty content with stop_reason=refusal is a safety
+    # decline, not malformed JSON: node_decide must say so (and the category), not "[]".
+    import orchestrator as o
+    w = WorldModel(scope=Scope.from_lines(["10.0.0.0/24"]))
+    w.add_service("10.0.0.5", 5432, name="postgresql")               # no builtin
+    monkeypatch.setattr(o, "get_world", lambda tid: w)
+    monkeypatch.setattr(o, "_rag_for_author", lambda svc, search=None: "")
+
+    class _Msg:
+        content = []
+        response_metadata = {"stop_reason": "refusal", "stop_details": {"category": "cyber"}}
+
+    class _LLM:
+        def invoke(self, p):
+            return _Msg()
+    monkeypatch.setattr(o, "author_llm", _LLM())
+    o.node_decide({"discovered_services": []}, {"configurable": {"thread_id": "t-refusal-lbl"}})
+    fails = [e for e in w.evidence if e.get("kind") == "llm_author_failed"]
+    assert fails and "refusal" in fails[0]["reason"].lower() and "cyber" in fails[0]["reason"]
+
+
+def test_node_decide_authors_from_list_shaped_content(monkeypatch):
+    # A thinking model that ACCEPTS returns [thinking, text] - the author must still
+    # parse the technique from the text block (not fail on the list).
+    import json
+    import orchestrator as o
+    import offense.catalog_author as author
+    w = WorldModel(scope=Scope.from_lines(["10.0.0.0/24"]))
+    w.add_service("10.0.0.5", 5432, name="postgresql")               # no builtin
+    monkeypatch.setattr(o, "get_world", lambda tid: w)
+    monkeypatch.setattr(o, "_rag_for_author", lambda svc, search=None: "")
+    monkeypatch.setattr(author, "persist_llm_technique", lambda *a, **k: None)
+    good = json.dumps({"id": "llm.pg.probe", "name": "PG probe", "domain": "db",
+                       "service": "postgresql", "requires": [], "tool": "psql",
+                       "command_template": "psql -h {target} -p {port} -l",
+                       "success_signal": "List of databases", "opens_session": False})
+
+    class _Msg:
+        content = [{"type": "thinking", "thinking": "reasoning"}, {"type": "text", "text": good}]
+        response_metadata = {"stop_reason": "end_turn"}
+
+    class _LLM:
+        def invoke(self, p):
+            return _Msg()
+    monkeypatch.setattr(o, "author_llm", _LLM())
+    o.node_decide({"discovered_services": []}, {"configurable": {"thread_id": "t-list-content"}})
+    authored = [e for e in w.evidence if e.get("kind") == "llm_technique"]
+    fails = [e for e in w.evidence if e.get("kind") == "llm_author_failed"]
+    assert authored and authored[0]["id"] == "llm.pg.probe" and not fails
+
+
+def test_reconcile_rejects_scheme_prefix_connection_string():
+    # Perforce P4PORT "ssl:{target}:{port}" on a credential-cue line must NOT be harvested
+    # as principal=ssl / secret={target (the false credential from scope-20261205-005536).
+    import orchestrator as o
+    w = WorldModel(scope=Scope.from_lines(["10.0.0.0/24"]))
+    o.reconcile_evidence(w, "Login requires: p4 -p ssl:{target}:{port} trust")
+    assert w.credentials == []
+
+
+def test_reconcile_rejects_placeholder_secret_for_plain_principal():
+    # Independently of the scheme list: any unrendered template placeholder in the
+    # secret ({...}) means a template leaked into the text, not a real credential.
+    import orchestrator as o
+    w = WorldModel(scope=Scope.from_lines(["10.0.0.0/24"]))
+    o.reconcile_evidence(w, "password hint: svc:{password}")
+    assert w.credentials == []
+
+
+def test_reconcile_still_harvests_a_real_credential():
+    # Guardrail must not over-reject: a genuine principal:secret on a cue line is kept.
+    import orchestrator as o
+    w = WorldModel(scope=Scope.from_lines(["10.0.0.0/24"]))
+    o.reconcile_evidence(w, "Found credentials in config: admin:Sup3rSecretPw")
+    assert any(c.principal == "admin" and c.secret == "Sup3rSecretPw" for c in w.credentials)
+
+
 def test_node_execute_audits_each_technique(monkeypatch):
     # Every technique going through node_execute leaves an EXEC line (id, host,
     # service, status), WITHOUT the rendered command (which would carry a credential).
@@ -377,11 +490,11 @@ def _patch_fake_agent(monkeypatch):
         content = "OK (fake)"
 
     class _FakeAgent:
-        def invoke(self, _):
+        def invoke(self, _, config=None):
             return {"messages": [_Msg()]}
 
     monkeypatch.setattr("agents.dynamic_agent.build_task_agent",
-                        lambda domain, world=None, mission_context="": _FakeAgent())
+                        lambda domain, world=None, mission_context="", **_kw: _FakeAgent())
 
 
 def test_blocked_missing_tool_escalates_and_not_marked_tried(monkeypatch, tmp_path):
@@ -727,10 +840,10 @@ def test_node_integrate_reads_tool_outputs_not_only_the_summary(monkeypatch, tmp
         content = "I read the backup file."
 
     class _Agent:
-        def invoke(self, _):
+        def invoke(self, _, config=None):
             return {"messages": [_Tool(), _Final()]}
     monkeypatch.setattr("agents.dynamic_agent.build_task_agent",
-                        lambda domain, world=None, mission_context="": _Agent())
+                        lambda domain, world=None, mission_context="", **_kw: _Agent())
     wm = WorldModel(scope=Scope.from_lines(["10.10.10.0/24"]))
     wm.add_service("10.10.10.5", 80, name="http")
     orch._MISSIONS["t_tool_out"] = wm
@@ -843,17 +956,17 @@ def test_authorize_sessions_counts_only_unauthorized_alive():
     assert orch.authorize_sessions(wm, "127.0.0.1") == 0
 
 
-def test_node_execute_runs_offensive_technique_deterministically(monkeypatch, tmp_path):
+def test_node_execute_runs_operator_technique_deterministically(monkeypatch, tmp_path):
     import orchestrator as orch
     from state import mission_io
     from catalog.loader import Technique
     monkeypatch.setattr(mission_io, "MISSIONS_ROOT", tmp_path)
-    # agent = tripwire: if it is called on an offensive technique, the test fails
+    # agent = tripwire: an `operator` technique is deterministic (llm/builtin use the agent)
     def _boom(*a, **k): raise AssertionError("the agent must not execute an offensive technique")
     monkeypatch.setattr("agents.dynamic_agent.build_task_agent", _boom)
-    tech = Technique(id="llm.win", name="n", domain="ad", service="smb", requires=set(),
+    tech = Technique(id="op.win", name="n", domain="ad", service="smb", requires=set(),
                      tool="crackmapexec", command_template="crackmapexec smb {target} -u {user} -H {hash}",
-                     success_signal="Pwn3d", provided_by="llm", opens_session=True)
+                     success_signal="Pwn3d", provided_by="operator", opens_session=True)
     monkeypatch.setattr(orch, "_CATALOG", [tech])
     monkeypatch.setattr(orch, "technique_available", lambda t: True)
     monkeypatch.setattr("offense.executor.execute_command",
@@ -865,7 +978,7 @@ def test_node_execute_runs_offensive_technique_deterministically(monkeypatch, tm
     cfg = {"configurable": {"thread_id": "t_off"}}
     planned = plan_tasks(wm, orch._CATALOG)
     reports = orch.node_execute({"planned": planned, "rag_context": ""}, cfg)["execution_reports"]
-    assert any(r["status"] == "done" and r["technique"] == "llm.win" for r in reports)
+    assert any(r["status"] == "done" and r["technique"] == "op.win" for r in reports)
     assert any(s.host == "127.0.0.1" and s.authorized is False for s in wm.sessions)
 
 

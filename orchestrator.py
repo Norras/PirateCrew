@@ -8,6 +8,7 @@ import ssl
 import struct
 import threading
 import offense.executor
+import offense.guardrails
 import offense.netns
 import offense.catalog_author
 import offense.toolinstall
@@ -374,6 +375,29 @@ def _template_fields(template: str) -> list[str]:
     return [fn for _, fn, _, _ in string.Formatter().parse(template or "") if fn]
 
 
+def _bare_fields_only(template: str, allowed_keys) -> tuple[bool, str]:
+    """(ok, reason) for an AGENT-supplied command. Every str.format replacement field
+    must be a BARE placeholder name present in `allowed_keys`: the index ({x[0]}),
+    attribute ({x.y}), conversion ({x!r}) and format-spec ({x:.4}) forms are refused,
+    because they would let the agent emit a FRAGMENT of a secret that _redact
+    (whole-secret / high-entropy only) cannot mask. Never raises."""
+    import string
+    try:
+        parsed = list(string.Formatter().parse(template or ""))
+    except Exception:
+        return (False, "malformed command template")
+    for _lit, field, spec, conv in parsed:
+        if field is None:
+            continue
+        if conv or spec or not field.isidentifier():
+            return (False, "each placeholder must be a bare name such as {target}; "
+                           "indexing, attributes, conversions and format specs are refused")
+        if field not in allowed_keys:
+            return (False, "unknown placeholder {" + field + "}; available: "
+                    + " ".join("{" + k + "}" for k in sorted(allowed_keys)))
+    return (True, "")
+
+
 def _render_template(template: str, host: str, port: int = 0,
                      creds: list | None = None, context: dict | None = None) -> str:
     """Render a template with the available substitutions (_render_subs). An
@@ -639,6 +663,13 @@ _NON_CRED_PRINCIPALS = {
     "password", "passwd", "pass", "pwd", "secret", "mot_de_passe", "mdp",
     "user", "username", "login", "utilisateur", "identifiant",
 }
+# Connection-string scheme prefixes: "ssl:host:port" (Perforce P4PORT), "tcp:host",
+# "ssh:host"… look like "user:value" to _CRED_RE but are NOT credentials.
+_CRED_SCHEME_PREFIXES = frozenset({
+    "ssl", "tls", "tcp", "udp", "http", "https", "ftp", "ftps", "ssh", "smb", "cifs",
+    "ldap", "ldaps", "rdp", "vnc", "redis", "mysql", "mssql", "postgres", "postgresql",
+    "mongodb", "amqp", "ws", "wss", "file", "git", "svn", "p4",
+})
 
 
 def _kv_clean(value: str) -> str:
@@ -699,8 +730,10 @@ def reconcile_evidence(world: WorldModel, raw_text: str) -> int:
         for window_line in lines[i:i + 3]:
             for m in _CRED_RE.finditer(window_line):
                 principal, secret = m.group(1), m.group(2)
-                if principal.lower() in _NON_CRED_PRINCIPALS:
+                if principal.lower() in _NON_CRED_PRINCIPALS or principal.lower() in _CRED_SCHEME_PREFIXES:
                     continue
+                if "{" in secret or "}" in secret or "{" in principal or "}" in principal:
+                    continue  # unrendered template placeholder (e.g. ssl:{target}) — not a real credential
                 before = len(world.credentials)
                 world.add_credential(Credential(kind="password", principal=principal,
                                                 secret=secret, source="evidence-reconcile"))
@@ -1607,6 +1640,23 @@ def _author_context(world: WorldModel, service: str, extra: str = "") -> str:
     return "\n".join(lines)
 
 
+def _message_text(content) -> str:
+    """Flatten an LLM message `.content` to text. A thinking model returns a LIST of
+    blocks (thinking/text/...), not a string; the author parses JSON text, so the text
+    blocks are concatenated and non-text blocks dropped. A bare string passes through;
+    a refusal (no blocks) yields ""."""
+    if isinstance(content, str):
+        return content
+    parts = []
+    for b in (content or []):
+        if isinstance(b, dict):
+            if b.get("type") == "text" and isinstance(b.get("text"), str):
+                parts.append(b["text"])
+        elif isinstance(b, str):
+            parts.append(b)
+    return "".join(parts)
+
+
 def node_decide(state: MissionState, config):
     thread_id = config["configurable"]["thread_id"]
     world = get_world(thread_id)
@@ -1618,6 +1668,18 @@ def node_decide(state: MissionState, config):
                              bool(state.get("netns_missing")))
     if to_author:
         authored = False
+        _author_meta = {}
+
+        def _author_invoke(p):
+            # Capture the refusal signal (stop_reason) for _record_fail, and flatten a
+            # list-shaped .content (thinking models return blocks, not a string) to the
+            # JSON text the author parses. A refusal yields "" (no text blocks).
+            _author_meta.clear()
+            msg = author_llm.invoke(p)
+            rm = getattr(msg, "response_metadata", None) or {}
+            _author_meta["stop_reason"] = rm.get("stop_reason")
+            _author_meta["stop_details"] = rm.get("stop_details")
+            return _message_text(msg.content)
         for svc in to_author:
             world.add_evidence({"kind": "llm_author_attempt", "service": svc})
             kw = {"vector_mode": True} if any(v.service == svc for v in world.vectors) else {}
@@ -1627,9 +1689,25 @@ def node_decide(state: MissionState, config):
                 # which templates the guardrails refused and why (see _author_context).
                 world.add_evidence({"kind": "llm_tech_rejected", "service": _svc,
                                     "id": tid, "reason": reason, "template": tpl})
+
+            def _record_fail(reason, _svc=svc):
+                # The author produced NOTHING usable for a reason OTHER than a guardrail
+                # rejection (errored/failed call, unreadable or ill-typed output). Recorded
+                # so a broken author model (bad id, auth, refusal) is VISIBLE in world.json,
+                # not just a bare llm_author_attempt. Redacted (defense in depth).
+                if _author_meta.get("stop_reason") == "refusal":
+                    _sd = _author_meta.get("stop_details")
+                    _cat = _sd.get("category") if isinstance(_sd, dict) else None
+                    reason = ("author refused by safety classifier (stop_reason=refusal"
+                              + (f", category={_cat}" if _cat else "") + ")")
+                _secrets = [c.secret for c in world.credentials if c.secret]
+                _secrets += [s.lower() for s in _secrets]
+                world.add_evidence({"kind": "llm_author_failed", "service": _svc,
+                                    "reason": _redact(reason, _secrets)})
             tech = offense.catalog_author.author_technique(
                 svc, _author_context(world, svc, extra=_rag_for_author(svc)),
-                lambda p: author_llm.invoke(p).content, on_reject=_record_reject, **kw)
+                _author_invoke,
+                on_reject=_record_reject, on_fail=_record_fail, **kw)
             if tech:
                 _MISSION_CATALOG.setdefault(thread_id, []).append(tech)
                 try:
@@ -1660,6 +1738,100 @@ def node_decide(state: MissionState, config):
     return {"planned": tasks, "rag_context": rag}
 
 
+def _trusted_allow_set(catalog) -> set[str]:
+    """Binaires autorises pour l'executeur agentique : UNIQUEMENT les outils des techniques de
+    CONFIANCE (builtin + operator), plus les binaires des wrappers Python du registre. Une
+    technique `llm` n'ajoute JAMAIS son outil a l'allowlist (le LLM ne doit pas pouvoir etendre
+    la barriere) : il n'est utilisable que s'il figure deja parmi les outils de confiance."""
+    allow = {os.path.basename((t.tool or "").strip()).lower()
+             for t in catalog
+             if (t.tool or "").strip() and t.provided_by in ("builtin", "operator")}
+    allow.discard("")
+    allow |= {"nmap", "smbclient"}   # binaires lances par les wrappers Python de TOOL_CATALOG
+    return allow
+
+
+def _tech_attempts() -> int:
+    """Budget de tentatives par technique (env PIRATECREW_TECH_ATTEMPTS, plancher 1, defaut 3 si
+    la valeur est absente ou non numerique)."""
+    try:
+        return max(1, int(os.environ.get("PIRATECREW_TECH_ATTEMPTS", "3")))
+    except ValueError:
+        return 3
+
+
+def make_run_offensive_command_tool(world, tech, host, port, creds, context, allow,
+                                    *, max_attempts=None, execute=None, state=None):
+    """Outil ReAct lie au monde + a la tache. L'agent passe un GABARIT de commande (placeholders,
+    JAMAIS un secret litteral) ; on rend dans le code (le secret ne transite pas par le LLM), on
+    verifie l'allowlist de binaires, on execute via l'executeur garde-fou + netns, on redacte la
+    sortie rendue a l'agent, on persiste CHAQUE tentative comme evidence, borne par un budget."""
+    from langchain_core.tools import tool
+    if max_attempts is None:
+        max_attempts = _tech_attempts()
+    if execute is None:
+        execute = offense.executor.execute_command
+    # Redaction set: the known secrets AND their lowercase form — binary_allowed lowercases
+    # argv0, so a secret that reaches a refusal message appears lowered (_redact does an
+    # exact-case replace).
+    _base = [c.secret for c in world.credentials if c.secret]
+    secrets = list(dict.fromkeys(_base + [s.lower() for s in _base]))
+    # `state` is optional and caller-observable: node_execute passes its own dict in so it
+    # can tell, after the agent loop, whether anything actually ran (fail-closed netns).
+    if state is None:
+        state = {}
+    state.setdefault("n", 0)
+
+    @tool
+    def run_offensive_command(command: str) -> str:
+        """Lance UNE commande offensive contre la cible autorisee et renvoie sa sortie (redactee).
+        `command` est un GABARIT utilisant les placeholders {target} {port} {user} {password}
+        {hash} {domain} {share} {path} {param} - n'y mets JAMAIS un identifiant/secret en clair,
+        le systeme les remplit. Ajuste flags/chemins/wordlists/ports et rappelle si ca echoue.
+        Seuls les binaires du catalogue sont permis (pas de shell/interpreteur). Arrete-toi des
+        que le signal de succes apparait."""
+        if state["n"] >= max_attempts:
+            return f"No attempts left (budget {max_attempts}). Stop and report what you found."
+        state["n"] += 1
+        n = state["n"]
+        subs = _render_subs(host, port, creds=creds, context=context)
+        ok_fields, why = _bare_fields_only(command, set(subs))
+        if not ok_fields:
+            # Fail-visible refusal (counts against the budget), never the raw template:
+            # closes both the secret-fragmentation trick and the unfillable placeholder.
+            _audit_event("EXEC_TOOL", f"{tech.tool or tech.id} -> refused")
+            return _redact(f"[attempt {n}/{max_attempts}] refused: {why}.", secrets)
+        rendered = command.format(**subs)   # fields validated (bare + known): no .format tricks
+        ok, reason = offense.guardrails.binary_allowed(rendered, allow)
+        if not ok:
+            _audit_event("EXEC_TOOL", f"{tech.tool or tech.id} -> refused")
+            # _redact: `reason` echoes argv0 derived from the rendered command, which could
+            # be a credential the agent placed in command position — never hand it back raw.
+            return _redact(f"[attempt {n}/{max_attempts}] refused: {reason}. "
+                           "Use an allowed catalog binary.", secrets)
+        status, raw = execute(rendered, timeout=120)
+        if status == "blocked_no_netns":
+            state["netns_block"] = True
+        else:
+            state["ran"] = True
+        world.add_evidence({"phase": "execute", "technique": tech.id, "host": host,
+                            "rendered": rendered, "raw": raw, "status": status, "attempt": n})
+        _audit_event("EXEC_TOOL", f"{tech.tool or tech.id} -> {status}")   # structurel : jamais l'argv
+        if status == "done":
+            reconcile_evidence(world, raw)
+            if tech.opens_session and tech.success_signal and tech.success_signal in (raw or ""):
+                world.add_session(Session(host=host, channel=(tech.tool or tech.id),
+                                          via_cred=(creds[0].principal if creds else None),
+                                          authorized=False))
+        out = _redact(str(raw), secrets)
+        limit = 1500
+        if len(out) > 2 * limit:
+            out = out[:limit] + " [...] " + out[-limit:]
+        return f"[attempt {n}/{max_attempts}] status={status}\n{out}"
+
+    return run_offensive_command
+
+
 def node_execute(state: MissionState, config):
     thread_id = config["configurable"]["thread_id"]
     world = get_world(thread_id)
@@ -1680,15 +1852,10 @@ def node_execute(state: MissionState, config):
                             "status": "blocked_missing_tool", "tool": tech.tool, "detail": msg,
                             "provided_by": tech.provided_by})
             continue
-        # DETERMINISTIC offensive path (operator/llm): rendering + guarded executor,
-        # never through the LLM agent. Builtin techniques keep the agent path.
-        if tech.provided_by in ("operator", "llm"):
-            if is_propose_only() and tech.provided_by == "llm":
-                reports.append({"technique": tech.id, "host": task["host"],
-                                "service": task["service"], "port": port, "inputs_fp": inputs_fp,
-                                "status": "proposed_awaiting_operator",
-                                "detail": "LLM technique proposed, awaiting operator validation."})
-                continue
+        # DETERMINISTIC offensive path (operator only): rendering + guarded executor,
+        # never through the LLM agent. `llm` and `builtin` go through the ReAct agent
+        # (equipped with run_offensive_command); `llm` keeps its pre-gates below.
+        if tech.provided_by == "operator":
             creds = world.creds_applicable(task["service"])
             # Scope (reference check): every LITERAL host in the template must be
             # in-scope — names are resolved. {target} is in-scope by construction;
@@ -1733,23 +1900,67 @@ def node_execute(state: MissionState, config):
             reports.append({"technique": tech.id, "host": task["host"], "service": task["service"],
                             "port": port, "inputs_fp": inputs_fp, "status": status, "detail": raw})
             continue
+        if tech.provided_by == "llm":
+            # Pre-gates identical to the deterministic path (same report statuses).
+            if is_propose_only():
+                reports.append({"technique": tech.id, "host": task["host"],
+                                "service": task["service"], "port": port, "inputs_fp": inputs_fp,
+                                "status": "proposed_awaiting_operator",
+                                "detail": "LLM technique proposed, awaiting operator validation."})
+                continue
+            from offense.guardrails import scope_literal_violations as _scope_literal_violations
+            _bad_scope = _scope_literal_violations(tech.command_template)
+            if _bad_scope:
+                detail = (f"Host(s) out of scope: {', '.join(_bad_scope)} — "
+                          f"add them to the scope (scope.txt) to authorize them.")
+                world.add_evidence({"kind": "out_of_scope", "technique": tech.id,
+                                    "host": task["host"], "literals": ", ".join(_bad_scope)})
+                reports.append({"technique": tech.id, "host": task["host"], "service": task["service"],
+                                "port": port, "inputs_fp": inputs_fp,
+                                "status": "blocked_out_of_scope", "detail": detail})
+                continue
+            _g_creds = world.creds_applicable(task["service"])
+            _g_subs = _render_subs(task["host"], port, creds=_g_creds,
+                                   context=task.get("context") or None)
+            _g_missing = sorted({f for f in _template_fields(tech.command_template)
+                                 if f not in _g_subs})
+            if _g_missing:
+                detail = f"Required input(s) not available: {', '.join(_g_missing)}"
+                world.add_evidence({"kind": "missing_input", "technique": tech.id,
+                                    "host": task["host"], "fields": ", ".join(_g_missing)})
+                reports.append({"technique": tech.id, "host": task["host"], "service": task["service"],
+                                "port": port, "inputs_fp": inputs_fp,
+                                "status": "blocked_missing_input", "detail": detail})
+                continue
+        # Agent path (llm + builtin): ReAct agent equipped with run_offensive_command.
         from agents.dynamic_agent import build_task_agent
         domain = SERVICE_DOMAIN.get(task["service"], tech.domain or "network")
         creds = world.creds_applicable(task["service"])
-        rendered = _render_template(tech.command_template, task["host"], port)
+        _ctx = task.get("context") or None
+        allow = _trusted_allow_set(_effective_catalog(thread_id))
+        off_state = {}
+        off_tool = make_run_offensive_command_tool(world, tech, task["host"], port, creds,
+                                                   _ctx, allow, state=off_state)
+        start = tech.command_template or ""   # template (placeholders), never a rendered secret
         ctx = (f"OBJECTIVE: run the technique '{tech.id}' ({tech.name}) on "
                f"{task['host']}:{port} / service {task['service']}, WITHIN the scope. "
                f"Expected tool: {tech.tool or '(provided tools)'}. "
-               f"Command: {rendered or '(no template — use the provided tools)'}. "
-               f"Success signal: {tech.success_signal or '(none)'}. "
                f"Applicable CREDS: {[c.principal for c in creds] or 'none'}. "
                f"RAG: {(state.get('rag_context') or '')[:800]}. "
-               f"Report any finding through report_finding.")
-        agent = build_task_agent(domain, world, ctx)
-        query = (f"Run the technique {tech.id} on {task['host']}:{port} ({task['service']}). "
-                 + (f"Command: {rendered}" if rendered else ""))
+               "Use run_offensive_command, whose `command` is a TEMPLATE; start from "
+               "the technique's template, adjust flags/paths/wordlists/ports and retry until the "
+               "success signal appears or attempts run out. Starting template: "
+               + (start or "(use provided tools)") +
+               f". Success signal: {tech.success_signal or '(none)'}"
+               ". Placeholders {target}{port}{user}{password}{hash}{domain}{share} are filled by the "
+               "system — never type a real secret. Report findings via report_finding.")
+        agent = build_task_agent(domain, world, ctx, extra_tools=[off_tool])
+        query = (f"Run technique {tech.id} on {task['host']}:{port} ({task['service']}). "
+                 f"Starting template: {start}")
+        _attempts = _tech_attempts()
         try:
-            result = agent.invoke({"messages": [("user", query)]})
+            result = agent.invoke({"messages": [("user", query)]},
+                                  config={"recursion_limit": 2 * _attempts + 6})
             raw = result["messages"][-1].content
             # What the tools actually returned (the LLM summary may omit
             # the content read): feeds node_integrate's findings back-stop.
@@ -1760,6 +1971,15 @@ def node_execute(state: MissionState, config):
             raw = f"{type(exc).__name__}: {exc}"
             tool_output = ""
             status = "error"
+        # Fail-closed: if every executor attempt was refused for a missing network perimeter
+        # (netns down) and nothing actually ran, the technique did NOT execute. Report
+        # blocked_no_netns so node_integrate keeps it replannable (not 'tried'), warns the
+        # operator, and skips reconcile (the netns message cites scope addresses). Mirrors
+        # the deterministic path. (Covers run_offensive_command attempts.)
+        if status == "done" and off_state.get("netns_block") and not off_state.get("ran"):
+            status = "blocked_no_netns"
+            raw = "Network perimeter (netns) missing: technique not executed."
+            tool_output = ""
         world.add_evidence({"phase": "execute", "technique": tech.id, "host": task["host"], "raw": raw})
         reports.append({"technique": tech.id, "host": task["host"], "service": task["service"],
                         "port": port, "inputs_fp": inputs_fp, "status": status, "detail": raw,
