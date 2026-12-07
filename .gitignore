@@ -50,3 +50,5 @@ Thumbs.db
 
 # === Operator attack templates — real arsenal stays LOCAL (dir kept via .gitkeep) ===
 catalog/operator/*.yaml
+# Operator-approved binary allowlist (A1): persistent, local, not versioned.
+catalog/operator/allowed-tools.txt

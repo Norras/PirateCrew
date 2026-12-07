@@ -43,7 +43,7 @@ def _read(log):
 def test_run_audit_logs_only_the_binary_not_arguments(_isolate, monkeypatch):
     monkeypatch.setattr(
         reg.subprocess, "run",
-        lambda *a, **k: types.SimpleNamespace(stdout="shares", stderr=""),
+        lambda *a, **k: types.SimpleNamespace(stdout="shares", stderr="", returncode=0),
     )
     reg._run(["smbclient", "//10.10.10.5/archives", "-U", "svc%TopS3cret!", "-c", "ls"])
     audit = _read(_isolate)

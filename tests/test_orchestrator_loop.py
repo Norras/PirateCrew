@@ -587,7 +587,59 @@ def test_drive_mission_prompts_installs_and_resumes():
                              {"question": "scope"}, prompt=lambda *_: next(answers), install=install)
     assert out == {"final_response": "done"}
     assert installed == ["ncat"]                     # a refusal never installs
-    assert resumed["val"] == {"ncat": "installed", "smbclient": "declined"}
+    assert resumed["val"]["installs"] == {"ncat": "installed", "smbclient": "declined"}
+
+
+def _install_seq(pending):
+    from langgraph.types import Command
+    seq = [{"__interrupt__": [type("I", (), {"value": list(pending)})()]},
+           {"final_response": "done"}]
+
+    def invoke(arg, config):
+        return seq[1] if isinstance(arg, Command) else seq[0]
+    return invoke
+
+
+def test_install_decision_records_tool_allowed():
+    # A2: an accepted install authorises the tool (evidence tool_allowed); a refusal/failure
+    # is set aside (tool_install_declined), never authorised.
+    import orchestrator as orch
+    wm = WorldModel(scope=Scope.from_lines(["10.0.0.0/24"]))
+    orch._record_install_decisions(wm, {"gobuster": "installed", "nikto": "declined",
+                                         "ffuf": "failed"})
+    kinds = {(e.get("kind"), e.get("tool")) for e in wm.evidence}
+    assert ("tool_allowed", "gobuster") in kinds
+    assert ("tool_install_declined", "nikto") in kinds and ("tool_install_declined", "ffuf") in kinds
+    assert ("tool_allowed", "nikto") not in kinds and ("tool_allowed", "ffuf") not in kinds
+
+
+def test_drive_mission_persists_allowlist_on_install():
+    # A2: accepting an install also persists the tool to the allowlist (installer vaut
+    # autoriser). The injected writer is called for 'installed' ONLY — never for a failed
+    # install nor a refusal — so a second question is never needed.
+    import orchestrator as orch
+    invoke = _install_seq(["ncat", "smbclient"])
+    written = []
+    answers = iter(["o", "o"])                       # both accepted; ncat installs, smbclient fails
+    orch.drive_mission(invoke, {"configurable": {"thread_id": "t"}}, {"q": "x"},
+                       prompt=lambda *_: next(answers),
+                       install=lambda p: {"status": "installed" if p == "ncat" else "failed"},
+                       allow_writer=written.append)
+    assert written == ["ncat"]
+
+
+def test_install_prompt_wording():
+    # A2: one combined question — installing AND authorising — never two.
+    import orchestrator as orch
+    invoke = _install_seq(["ncat"])
+    seen = []
+
+    def prompt(text):
+        seen.append(text)
+        return "n"                                   # decline (no install, no write)
+    orch.drive_mission(invoke, {"configurable": {"thread_id": "t"}}, {"q": "x"},
+                       prompt=prompt, install=lambda p: {"status": "installed"})
+    assert seen and "installer" in seen[0].lower() and "autoriser" in seen[0].lower()
 
 
 def test_end_to_end_install_gate_single_recon_no_reexec(monkeypatch, tmp_path):
@@ -628,10 +680,12 @@ def test_end_to_end_install_gate_single_recon_no_reexec(monkeypatch, tmp_path):
     exec_runs = {}
     real_execute = orch.node_execute
 
-    def counting_execute(state, config):                # count ACTUAL executions per technique
+    def counting_execute(state, config):                # count each dispatch per technique
         out = real_execute(state, config)
         for r in out.get("execution_reports", []):
-            if r.get("status") in ("done", "error"):
+            # blocked_missing_tool is the one status that re-dispatches (install + relaunch);
+            # every other outcome (done/error/not_executed/…) is one real pass through execute.
+            if r.get("status") != "blocked_missing_tool":
                 k = (r["host"], r["service"], r["technique"], r.get("inputs_fp", ""), r.get("port"))
                 exec_runs[k] = exec_runs.get(k, 0) + 1
         return out
@@ -1091,8 +1145,9 @@ def test_node_execute_blocks_out_of_scope_hostname_resolving(monkeypatch, tmp_pa
     assert r["status"] == "blocked_out_of_scope" and "evil.example.com" in r["detail"]
 
 
-def test_node_integrate_marks_missing_input_tried(monkeypatch, tmp_path):
-    # blocked_missing_input is marked 'tried' (loop-safe: no infinite replanning).
+def test_node_integrate_marks_missing_input_with_its_own_label(monkeypatch, tmp_path):
+    # blocked_missing_input is loop-safe (is_tried = any ledger entry: no infinite replanning)
+    # but recorded with its OWN honest label, never 'tried' — the technique never ran (B3).
     import orchestrator as orch
     from state import mission_io
     monkeypatch.setattr(mission_io, "MISSIONS_ROOT", tmp_path)
@@ -1104,6 +1159,30 @@ def test_node_integrate_marks_missing_input_tried(monkeypatch, tmp_path):
                 "inputs_fp": "", "status": "blocked_missing_input", "detail": "missing {share}"}]
     orch.node_integrate({"planned": [], "execution_reports": reports, "cycle": 0}, cfg)
     assert wm.is_tried("127.0.0.1", "smb", "llm.share", inputs_fp="", port=445) is True
+    assert wm.technique_ledger[("127.0.0.1", "smb", "llm.share", "", 445)] == "blocked_missing_input"
+
+
+def test_timeout_and_not_executed_keep_own_ledger_label(monkeypatch, tmp_path):
+    # An agent technique that only timed out, or never ran, is loop-safe but labeled with its
+    # own honest status (not 'tried'/'done'), so the ledger and the report tell the truth (B3).
+    import orchestrator as orch
+    from state import mission_io
+    monkeypatch.setattr(mission_io, "MISSIONS_ROOT", tmp_path)
+    wm = WorldModel(scope=Scope.from_lines(["127.0.0.1/32"]))
+    wm.add_service("127.0.0.1", 445, name="smb")
+    orch._MISSIONS["t_lbl"] = wm
+    cfg = {"configurable": {"thread_id": "t_lbl"}}
+    reports = [
+        {"technique": "a.timeout", "host": "127.0.0.1", "service": "smb", "port": 445,
+         "inputs_fp": "", "status": "timeout", "detail": "no attempt completed"},
+        {"technique": "a.none", "host": "127.0.0.1", "service": "smb", "port": 445,
+         "inputs_fp": "", "status": "not_executed", "detail": "no command was launched"},
+    ]
+    orch.node_integrate({"planned": [], "execution_reports": reports, "cycle": 0}, cfg)
+    assert wm.technique_ledger[("127.0.0.1", "smb", "a.timeout", "", 445)] == "timeout"
+    assert wm.technique_ledger[("127.0.0.1", "smb", "a.none", "", 445)] == "not_executed"
+    assert wm.is_tried("127.0.0.1", "smb", "a.timeout", "", 445) is True
+    assert wm.is_tried("127.0.0.1", "smb", "a.none", "", 445) is True
 
 
 def test_blocked_no_netns_escalates_and_is_not_marked_tried(monkeypatch, tmp_path):
@@ -1369,13 +1448,16 @@ def _world_blocked_ssh_and_dry_service(thread_id):
     return wm
 
 
-@pytest.mark.parametrize("case, tool_present, propose_only, netns_missing, want_authored", [
-    ("planned technique blocked on a missing tool", False, False, False, ["jetdirect"]),
-    ("planned llm technique only proposed (propose-only)", True, True, False, ["jetdirect"]),
-    ("a runnable task remains: the author waits", True, False, False, []),
-    ("no network perimeter: nothing the author writes could run", False, False, True, []),
+@pytest.mark.parametrize("case, tool_present, authorized, propose_only, netns_missing, want_authored", [
+    ("planned technique blocked on a missing tool", False, False, False, False, ["jetdirect"]),
+    ("planned llm technique only proposed (propose-only)", True, False, True, False, ["jetdirect"]),
+    ("tool present AND authorised: a runnable task remains, the author waits",
+     True, True, False, False, []),
+    ("tool present but NOT authorised (A3): not runnable, so the author's turn",
+     True, False, False, False, ["jetdirect"]),
+    ("no network perimeter: nothing the author writes could run", False, False, False, True, []),
 ])
-def test_decide_authors_when_no_planned_task_can_run(monkeypatch, case, tool_present,
+def test_decide_authors_when_no_planned_task_can_run(monkeypatch, case, tool_present, authorized,
                                                     propose_only, netns_missing, want_authored):
     import orchestrator as orch
     import offense.catalog_author as author
@@ -1387,8 +1469,10 @@ def test_decide_authors_when_no_planned_task_can_run(monkeypatch, case, tool_pre
     calls = []
     monkeypatch.setattr(author, "author_technique",
                         lambda svc, ctx, invoke, **kw: calls.append(svc) or None)
-    tid = f"t_decide_norun_{tool_present}_{propose_only}_{netns_missing}"
-    _world_blocked_ssh_and_dry_service(tid)
+    tid = f"t_decide_norun_{tool_present}_{authorized}_{propose_only}_{netns_missing}"
+    wm = _world_blocked_ssh_and_dry_service(tid)
+    if authorized:   # operator authorised ssh-user-enum this mission (A3) -> the task is runnable
+        wm.add_evidence({"kind": "tool_allowed", "tool": "ssh-user-enum", "via": "prompt"})
     out = orch.node_decide({"discovered_services": [], "netns_missing": netns_missing},
                            {"configurable": {"thread_id": tid}})
     assert calls == want_authored, case
@@ -1405,11 +1489,14 @@ def test_route_asks_to_install_before_handing_over_to_the_author(monkeypatch):
     _world_blocked_ssh_and_dry_service("t_route_gate_first")
     base = {"cycle": 5, "max_cycles": 10, "thread_id": "t_route_gate_first",
             "pending_installs": ["ssh-user-enum"]}
+    authz = {**base, "pending_installs": [], "pending_authorizations": ["hydra"]}
     monkeypatch.setattr(orch, "_INSTALL_GATE", True)
     assert route_after_integrate(dict(base)) == "install_gate"
+    assert route_after_integrate(dict(authz)) == "install_gate"   # A3: a pending authorisation also gates
     assert route_after_integrate({**base, "pending_installs": []}) == "continue"   # author's turn
     monkeypatch.setattr(orch, "_INSTALL_GATE", False)
     assert route_after_integrate(dict(base)) == "continue"      # non-interactive: author's turn
+    assert route_after_integrate(dict(authz)) == "continue"     # non-interactive: never loops to the gate
 
 
 def _run_authored_absent_tool_mission(monkeypatch, tmp_path, tid, gate):
@@ -1475,3 +1562,295 @@ def test_authored_absent_tool_no_longer_spins_to_the_cap_non_interactive(monkeyp
     # Option Y kept: not declined -> not set aside, still "install it then relaunch"
     assert wm.is_tried("127.0.0.1", "ssh", "ssh.absent-tool", "", 22) is False
     assert "sudo apt install -y ssh-user-enum" in out["final_response"]
+
+
+# --- A3: authorising a present-but-unallowlisted tool ---------------------------- #
+
+def test_blocked_tool_not_allowed_set_aside_rules(monkeypatch, tmp_path):
+    # node_integrate on blocked_tool_not_allowed: an unauthorisable binary (deny=True) OR one the
+    # operator already refused this mission (tool_allow_declined) is set aside (is_tried, so the
+    # loop stops spinning it); a plain unknown binary stays replannable until the gate asks.
+    import orchestrator as orch
+    from state import mission_io
+    monkeypatch.setattr(mission_io, "MISSIONS_ROOT", tmp_path)
+    _patch_fake_agent(monkeypatch)
+    wm = WorldModel(scope=Scope.from_lines(["127.0.0.1/32"]))
+    wm.add_service("127.0.0.1", 22, name="ssh")
+    wm.add_evidence({"kind": "tool_allow_declined", "tool": "hydra"})   # already refused this run
+    orch._MISSIONS["t_tna"] = wm
+    cfg = {"configurable": {"thread_id": "t_tna"}}
+    base = {"host": "127.0.0.1", "service": "ssh", "port": 22, "inputs_fp": ""}
+    reports = [
+        {"status": "blocked_tool_not_allowed", "tool": "bash", "deny": True, "technique": "t-deny", **base},
+        {"status": "blocked_tool_not_allowed", "tool": "hydra", "deny": False, "technique": "t-decl", **base},
+        {"status": "blocked_tool_not_allowed", "tool": "ncrack", "deny": False, "technique": "t-open", **base},
+    ]
+    orch.node_integrate({"execution_reports": reports, "cycle": 0}, cfg)
+    assert wm.is_tried("127.0.0.1", "ssh", "t-deny", "", 22) is True    # unauthorisable -> set aside
+    assert wm.is_tried("127.0.0.1", "ssh", "t-decl", "", 22) is True    # already refused -> set aside
+    assert wm.is_tried("127.0.0.1", "ssh", "t-open", "", 22) is False   # unknown, not refused -> replannable
+
+
+def test_denylisted_tool_in_evidence_is_still_refused():
+    # Review Focus 2: even if a deny-listed binary carried a gate 'via' marker in a tool_allowed
+    # evidence, the deny list still wins at binary_allowed — the allow set can never re-enable a
+    # shell/interpreter.
+    import orchestrator as orch
+    from offense.guardrails import binary_allowed
+    wm = WorldModel(scope=Scope.from_lines(["127.0.0.1/32"]))
+    wm.add_evidence({"kind": "tool_allowed", "tool": "bash", "via": "prompt"})
+    allow = orch._trusted_allow_set([], world=wm)
+    assert "bash" in allow                                     # present in the allow set...
+    ok, msg = binary_allowed("bash -c id", allow)
+    assert ok is False and "not allowed" in msg                # ...but refused anyway (deny wins)
+
+
+class _RunsHydra:
+    """Fake agent that actually invokes run_offensive_command once with a hydra template."""
+    def __init__(self, tool):
+        self.tool = tool
+
+    def invoke(self, payload, config=None):
+        self.tool.invoke({"command": "hydra -l x {target} ssh"})
+        return {"messages": [type("M", (), {"type": "ai", "content": "done"})()]}
+
+
+def test_authorized_tool_executes_through_real_allow_set(monkeypatch, tmp_path):
+    # Once hydra is authorised (tool_allowed via the gate), the allow set handed to the REAL
+    # run_offensive_command must include it, so the agent's hydra command actually runs — not a
+    # mocked allow set (this is what catches the "world not passed at node_execute" bug).
+    import orchestrator as orch
+    from state import mission_io
+    from catalog.loader import Technique
+    monkeypatch.setattr(mission_io, "MISSIONS_ROOT", tmp_path)
+    monkeypatch.setattr(orch, "technique_available", lambda t: True)
+    monkeypatch.setattr("offense.executor.execute_command", lambda rendered, **kw: ("done", "logged in"))
+    monkeypatch.setattr("agents.dynamic_agent.build_task_agent",
+                        lambda domain, world=None, mission_context="", *, extra_tools=None, model=None:
+                        _RunsHydra(extra_tools[0]))
+    tech = Technique(id="llm.hydra", name="h", domain="network", service="ssh", requires=set(),
+                     tool="hydra", command_template="hydra -l x {target} ssh",
+                     success_signal="logged in", provided_by="llm")
+    monkeypatch.setattr(orch, "_CATALOG", [tech])
+    wm = WorldModel(scope=Scope.from_lines(["127.0.0.1/32"]))
+    wm.add_service("127.0.0.1", 22, name="ssh")
+    wm.add_evidence({"kind": "tool_allowed", "tool": "hydra", "via": "prompt"})   # operator authorised
+    orch._MISSIONS["t_auth_run"] = wm
+    state = {"planned": [{"technique_id": "llm.hydra", "host": "127.0.0.1", "service": "ssh",
+                          "port": 22, "inputs_fp": ""}], "rag_context": ""}
+    reports = orch.node_execute(state, {"configurable": {"thread_id": "t_auth_run"}})["execution_reports"]
+    assert reports[0]["status"] == "done"      # authorised -> pre-check ok -> hydra ran
+
+
+def _run_present_unallowed_tool_mission(monkeypatch, tmp_path, tid, answer, gate=True):
+    """Real decide/execute/integrate/route/gate: ONE llm technique whose tool (hydra) is PRESENT
+    but not allowlisted. The operator answers `answer` at the [OUTIL] gate. The allow set and
+    binary_allowed are the REAL ones (not mocked). `gate=False` = non-interactive (no gate)."""
+    import orchestrator as orch
+    import offense.catalog_author as author
+    from state import mission_io
+    from catalog.loader import Technique
+    from langgraph.graph import StateGraph, START, END
+    from langgraph.checkpoint.memory import MemorySaver
+    monkeypatch.setattr(mission_io, "MISSIONS_ROOT", tmp_path)
+    monkeypatch.setattr(orch.shutil, "which", lambda b: "/usr/bin/" + b)   # hydra present on PATH
+    monkeypatch.setattr(orch, "_INSTALL_GATE", gate)
+    monkeypatch.setattr(orch, "_rag_for_author", lambda svc, search=None: "")
+    monkeypatch.setenv("PIRATECREW_AUTHOR_TRIES", "1")
+    monkeypatch.setattr(author, "author_technique", lambda svc, ctx, invoke, **kw: None)
+    ran = []
+    monkeypatch.setattr("offense.executor.execute_command",
+                        lambda rendered, **kw: ran.append(rendered) or ("done", "logged in"))
+    monkeypatch.setattr("agents.dynamic_agent.build_task_agent",
+                        lambda domain, world=None, mission_context="", *, extra_tools=None, model=None:
+                        _RunsHydra(extra_tools[0]))
+    tech = Technique(id="llm.hydra", name="h", domain="network", service="ssh", requires=set(),
+                     tool="hydra", command_template="hydra -l x {target} ssh",
+                     success_signal="logged in", provided_by="llm", opens_session=False)
+    monkeypatch.setattr(orch, "_CATALOG", [tech])
+    wm = WorldModel(scope=Scope.from_lines(["127.0.0.1/32"]))
+    wm.add_service("127.0.0.1", 22, name="ssh")
+    orch._MISSIONS[tid] = wm
+    g = StateGraph(orch.MissionState)
+    g.add_node("decide", orch.node_decide)
+    g.add_node("execute", orch.node_execute)
+    g.add_node("integrate", orch.node_integrate)
+    g.add_node("install_gate", orch.install_gate)
+    g.add_edge(START, "decide")
+    g.add_edge("decide", "execute")
+    g.add_edge("execute", "integrate")
+    g.add_conditional_edges("integrate", orch.route_after_integrate,
+                            {"continue": "decide", "finish": END, "install_gate": "install_gate"})
+    g.add_edge("install_gate", "decide")
+    app = g.compile(checkpointer=MemorySaver())
+    prompts = []
+    out = orch.drive_mission(
+        app.invoke, {"configurable": {"thread_id": tid}, "recursion_limit": 100},
+        {"cycle": 0, "thread_id": tid, "max_cycles": 10, "planned": [], "execution_reports": []},
+        prompt=lambda text: prompts.append(text) or answer)
+    return wm, out, prompts, ran
+
+
+def test_authorize_present_tool_oui_runs_then_terminates(monkeypatch, tmp_path):
+    # "oui": the gate authorises hydra, the next cycle actually runs it, the mission terminates.
+    wm, out, prompts, ran = _run_present_unallowed_tool_mission(
+        monkeypatch, tmp_path, "t_authz_oui", answer="o")
+    assert any("[OUTIL]" in p and "hydra" in p for p in prompts)         # asked to authorise
+    assert any("hydra" in r for r in ran)                                # authorised -> hydra RAN
+    assert wm.is_tried("127.0.0.1", "ssh", "llm.hydra", "", 22) is True
+    assert out["cycle"] < 10                                             # terminated, no livelock
+
+
+def test_authorize_present_tool_non_sets_aside_not_reproposed(monkeypatch, tmp_path):
+    # "non": hydra is set aside, never runs, and is asked about exactly once.
+    wm, out, prompts, ran = _run_present_unallowed_tool_mission(
+        monkeypatch, tmp_path, "t_authz_non", answer="n")
+    assert len([p for p in prompts if "[OUTIL]" in p]) == 1              # asked once, never re-asked
+    assert not any("hydra" in r for r in ran)                           # refused -> hydra never ran
+    assert wm.is_tried("127.0.0.1", "ssh", "llm.hydra", "", 22) is True  # set aside
+    assert out["cycle"] < 10
+
+
+def test_non_interactive_unallowed_tool_no_livelock(monkeypatch, tmp_path):
+    # RF3 / review I2: non-interactive run (no gate), one llm technique whose tool is PRESENT but
+    # NOT allowlisted. It must NOT prompt and must NOT spin to the cycle cap: the A3 pre-check keeps
+    # it out of _runnable_tasks, the author is asked for an alternative and (here) returns None, so
+    # the mission terminates by exhaustion.
+    wm, out, prompts, ran = _run_present_unallowed_tool_mission(
+        monkeypatch, tmp_path, "t_authz_noninteractive", answer="o", gate=False)
+    assert prompts == []                        # non-interactive: never prompted
+    assert not any("hydra" in r for r in ran)   # unallowlisted tool never ran
+    assert out["cycle"] < 10                     # terminated by exhaustion, no livelock
+
+
+def test_non_interactive_unallowed_tool_is_named_in_summary(monkeypatch, tmp_path):
+    # C5 / §4.4: non-interactive run, one llm technique whose present binary is NOT allowlisted. The
+    # final summary must NAME the binary and say how to authorise it (relaunch interactively, or add
+    # it to the allowlist file) — otherwise the mission ends "Exhausted" telling the operator nothing.
+    wm, out, prompts, ran = _run_present_unallowed_tool_mission(
+        monkeypatch, tmp_path, "t_authz_named", answer="o", gate=False)
+    assert "hydra" in out["final_response"]                       # the blocked binary is named
+    assert "allowed-tools.txt" in out["final_response"]           # and how to authorise it
+    assert out["cycle"] < 10                                      # no loop to the cycle cap
+
+
+def test_author_context_lists_allowed_bins_and_forbids_interpreters():
+    # A4: the author is told, factually, which binaries are executable (the allowlist) and that
+    # shells/interpreters/wrappers never are — so it stops proposing techniques that can't run.
+    import orchestrator as orch
+    wm = WorldModel(scope=Scope.from_lines(["10.0.0.0/24"]))
+    wm.add_service("10.0.0.1", 445, name="smb")
+    ctx = orch._author_context(wm, "smb", allow={"nmap", "smbclient"})
+    assert "nmap" in ctx and "smbclient" in ctx
+    assert "interpreter" in ctx.lower() or "shell" in ctx.lower()
+
+
+def test_announced_binaries_drops_python_wrappers():
+    # C6: builtin techniques declare Python-wrapper tools (http_get, tcp_port_check, ...) that land
+    # in the trusted allow set but are NOT executable binaries. The announced list keeps the real
+    # binaries and drops the wrappers (announcing one makes the agent 127 on it, reported 'done').
+    import orchestrator as orch
+    out = orch._announced_binaries({"smbclient", "nmap", "ffuf", "http_get", "tcp_port_check"})
+    assert "smbclient" in out and "nmap" in out and "ffuf" in out
+    assert "http_get" not in out and "tcp_port_check" not in out
+
+
+def test_author_context_omits_python_wrapper_tool_names():
+    # C6: the author must not be told a Python wrapper is executable.
+    import orchestrator as orch
+    wm = WorldModel(scope=Scope.from_lines(["10.0.0.0/24"]))
+    wm.add_service("10.0.0.1", 445, name="smb")
+    ctx = orch._author_context(wm, "smb", allow={"smbclient", "http_get", "tcp_port_check"})
+    assert "smbclient" in ctx
+    assert "http_get" not in ctx and "tcp_port_check" not in ctx
+
+
+def test_author_context_includes_operator_declined():
+    # A4: tools the operator refused to authorise this mission are named so the author won't
+    # re-propose them.
+    import orchestrator as orch
+    wm = WorldModel(scope=Scope.from_lines(["10.0.0.0/24"]))
+    wm.add_service("10.0.0.1", 445, name="smb")
+    wm.add_evidence({"kind": "tool_allow_declined", "tool": "hydra"})
+    ctx = orch._author_context(wm, "smb", allow={"nmap"})
+    assert "hydra" in ctx and "refused" in ctx.lower()
+
+
+def test_audit_traces_gate_prompt_and_decision(monkeypatch, tmp_path):
+    # A5: the gate prompt (drive_mission) and each recorded decision (gate node) leave STRUCTURAL
+    # audit lines — package/binary names and outcomes only, never argv or a secret.
+    import orchestrator as orch
+    from state import mission_io
+    from langgraph.graph import StateGraph, START, END
+    from langgraph.checkpoint.memory import MemorySaver
+    monkeypatch.setattr(mission_io, "MISSIONS_ROOT", tmp_path)
+    tid = "t_audit_gate"
+    orch._MISSIONS[tid] = WorldModel(scope=Scope.from_lines(["127.0.0.1/32"]))
+
+    def seed(state, config):
+        return {"pending_installs": ["ncat", "nikto"], "pending_authorizations": ["hydra"]}
+    g = StateGraph(orch.MissionState)
+    g.add_node("seed", seed)
+    g.add_node("install_gate", orch.install_gate)
+    g.add_edge(START, "seed")
+    g.add_edge("seed", "install_gate")
+    g.add_edge("install_gate", END)
+    app = g.compile(checkpointer=MemorySaver())
+    answers = iter(["o", "n", "o"])    # ncat installed ; nikto declined ; hydra authorised
+    orch.drive_mission(
+        app.invoke, {"configurable": {"thread_id": tid}, "recursion_limit": 50},
+        {"cycle": 0, "thread_id": tid, "planned": [], "execution_reports": []},
+        prompt=lambda *_: next(answers),
+        install=lambda p: {"status": "installed" if p == "ncat" else "failed"})
+    log = (tmp_path / "audit.log").read_text(encoding="utf-8", errors="replace")
+    assert "TOOL_GATE | prompt ncat" in log and "TOOL_GATE | prompt hydra" in log
+    assert "INSTALL | ncat -> installed" in log
+    assert "INSTALL | nikto -> declined" in log
+    assert "TOOL_ALLOW | ncat -> allowed (install)" in log    # installed => authorised
+    assert "TOOL_ALLOW | hydra -> allowed (prompt)" in log     # operator authorised the present tool
+
+
+def test_gate_eof_is_decline_not_crash(monkeypatch, tmp_path):
+    # Spec §4.4 / review M3: Ctrl-D (EOFError) at the gate is a REFUSAL, not a mission crash.
+    import orchestrator as orch
+    from state import mission_io
+    from langgraph.graph import StateGraph, START, END
+    from langgraph.checkpoint.memory import MemorySaver
+    monkeypatch.setattr(mission_io, "MISSIONS_ROOT", tmp_path)
+    tid = "t_gate_eof"
+    orch._MISSIONS[tid] = WorldModel(scope=Scope.from_lines(["127.0.0.1/32"]))
+    writes = []
+
+    def seed(state, config):
+        return {"pending_installs": ["ncat"], "pending_authorizations": ["hydra"]}
+    g = StateGraph(orch.MissionState)
+    g.add_node("seed", seed)
+    g.add_node("install_gate", orch.install_gate)
+    g.add_edge(START, "seed")
+    g.add_edge("seed", "install_gate")
+    g.add_edge("install_gate", END)
+    app = g.compile(checkpointer=MemorySaver())
+
+    def eof_prompt(*_):
+        raise EOFError()
+    out = orch.drive_mission(
+        app.invoke, {"configurable": {"thread_id": tid}, "recursion_limit": 50},
+        {"cycle": 0, "thread_id": tid, "planned": [], "execution_reports": []},
+        prompt=eof_prompt,
+        install=lambda p: writes.append(("install", p)) or {"status": "installed"},
+        allow_writer=lambda b: writes.append(("allow", b)))
+    assert out is not None            # no crash: EOF handled, mission completed
+    assert writes == []               # EOF = decline for BOTH gates: nothing installed or allowed
+
+
+def test_execute_excerpt_prefers_rendered_evidence():
+    # N2: the author's excerpt is the REAL last command's output (the evidence that carries a
+    # `rendered` command), not the agent's final summary evidence (which carries no `rendered`).
+    import orchestrator as orch
+    wm = WorldModel(scope=Scope.from_lines(["127.0.0.1/32"]))
+    wm.add_evidence({"phase": "execute", "technique": "t1", "host": "127.0.0.1",
+                     "raw": "REAL nmap output: 445/tcp open", "rendered": "nmap -p445 127.0.0.1"})
+    wm.add_evidence({"phase": "execute", "technique": "t1", "host": "127.0.0.1",
+                     "raw": "Agent summary: I scanned the host."})   # later, but no rendered
+    ex = orch._execute_excerpt(wm, "t1", "127.0.0.1")
+    assert "REAL nmap output" in ex and "Agent summary" not in ex

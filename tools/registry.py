@@ -75,8 +75,13 @@ def _validate_target(target: str) -> str:
     return assert_in_scope(target)
 
 
-def _run(cmd_list, timeout: int = 120) -> str:
-    """Bounded, audited subprocess.run. Does not raise: returns a message on failure.
+def _run_rc(cmd_list, timeout: int = 120) -> tuple[int | None, str]:
+    """Bounded, audited subprocess.run returning `(returncode, output)`. Does not raise.
+
+    The return code is exposed so a caller (`offense.netns.run_isolated`) can tell a
+    GNU `timeout` kill (124, or 137 after `-k`) from a normal exit; `_run` keeps the
+    plain-string contract for the registry's tool wrappers. On `FileNotFoundError`
+    the code is 127, on an outer `TimeoutExpired` it is 124 (same as GNU timeout).
 
     audit.log gets only the STRUCTURAL fact (which binary ran), never the
     rendered argv: a tool argument can carry a credential (`smbclient -U u%pass`)
@@ -91,17 +96,24 @@ def _run(cmd_list, timeout: int = 120) -> str:
             text=True,
             timeout=timeout,
             shell=False,
+            stdin=subprocess.DEVNULL,   # C1: a tool reading stdin (ffuf/nikto) must not block
         )
     except FileNotFoundError:
         msg = f"Binary not found: {cmd_list[0]!r} (missing from PATH). Install it to use this tool."
         _audit("ERROR", msg)
-        return msg
+        return (127, msg)
     except subprocess.TimeoutExpired:
         msg = f"Timeout exceeded ({timeout}s) for: {' '.join(cmd_list)}"
         _audit("TIMEOUT", f"{binary} ({timeout}s)")  # structural only, never the rendered argv
-        return msg
+        return (124, msg)
     output = ((proc.stdout or "") + (proc.stderr or "")).strip()
-    return output or "(no output)"
+    return (proc.returncode, output or "(no output)")
+
+
+def _run(cmd_list, timeout: int = 120) -> str:
+    """Bounded, audited subprocess.run. Does not raise: returns a message on failure.
+    Thin string wrapper over `_run_rc` (return code discarded) for the tool wrappers."""
+    return _run_rc(cmd_list, timeout)[1]
 
 
 def _audit_url(url: str) -> str:

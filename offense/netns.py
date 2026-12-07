@@ -19,6 +19,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 
 from scope import Scope, ScopeError, get_active_scope, load_scope
 
@@ -40,6 +41,11 @@ SUDOERS_PATH = "/etc/sudoers.d/piratecrew"
 # `run=None` and fall back to it, which lets the test suite neutralize it in one
 # go (conftest) — no unit test runs sudo/ip/nft.
 _spawn = subprocess.run
+
+# Monotonic clock, injected like `_spawn` so the suite can simulate elapsed time without real
+# sleeps. run_isolated uses it to tell a real deadline kill (124/137 after the deadline elapsed)
+# from a tool's own 124/137 exit code, which GNU `timeout` passes straight through.
+_clock = time.monotonic
 
 _LINK_PREFIXLEN = LINK_NET.split("/")[1]
 _RESOLV_PATH = f"/etc/netns/{NS_NAME}/resolv.conf"
@@ -100,6 +106,25 @@ exec setpriv --reuid "$uid" --regid "$gid" --init-groups -- "$@"
 
 class NetnsError(Exception):
     """Namespace missing, not matching the active scope, or setup impossible."""
+
+
+class CommandFailed(Exception):
+    """A command was launched in the intact namespace but produced no usable result: it was
+    killed (by its deadline or a signal) or its binary could not be executed. Deliberately NOT a
+    `NetnsError` — the perimeter held; mapping it to `blocked_no_netns` would be a lie. The
+    recon-path callers (`nmap_discover`, `nmap_identify`) catch THIS base, so a new failure mode
+    never escapes to abort the mission (C1 / C6 / C9)."""
+
+
+class CommandTimeout(CommandFailed):
+    """Killed by its deadline (GNU `timeout`, exit 124, or 137 after -k) once the deadline had
+    actually elapsed: the command simply ran too long."""
+
+
+class CommandNotRunnable(CommandFailed):
+    """The chosen binary could not be executed (GNU `timeout` exit 126 = found but not executable,
+    127 = not found): a wrapper name or an uninstalled tool reached execution. An honest execution
+    error, never 'done' (C6)."""
 
 
 def scope_v4(scope: Scope) -> list[ipaddress.IPv4Network]:
@@ -388,12 +413,18 @@ def run_isolated(argv: list[str], timeout: int = 120) -> str:
 
     The verification is redone on EVERY call (no cache): a modified scope.txt
     or a table deleted mid-mission blocks from the very next command.
-    Raises NetnsError; nothing is run in that case."""
+
+    Raises `NetnsError` when the scope/namespace is not in place (nothing is run). When the
+    command ran but yielded no usable result it raises a `CommandFailed`: `CommandTimeout` on a
+    real deadline kill (124/137 once the deadline has elapsed), `CommandNotRunnable` when the
+    binary could not be executed (126/127), or a bare `CommandFailed` on an early 137 (a signal
+    killed it before the deadline). Otherwise returns the output — including an early 124, which
+    is the tool's own exit code passed through by `timeout`."""
     scope = get_active_scope()
     if scope is None:
         raise NetnsError("No active scope: execution refused.")
     verify(scope)
-    from tools.registry import _run  # lazy: avoids an import cycle
+    from tools.registry import _run_rc  # lazy: avoids an import cycle
     # What follows runs AFTER the helper script drops privileges:
     # - `env PATH=...` gives the tool the mission's PATH back (sudo reset it),
     #   the very one `technique_available` used to find it;
@@ -402,11 +433,30 @@ def run_isolated(argv: list[str], timeout: int = 120) -> str:
     #   would hang the mission. The outer timeout (+15 s) is only a safety net.
     inner = ["env", f"PATH={os.environ.get('PATH') or _DEFAULT_PATH}",
              "timeout", "-k", "5", str(int(timeout)), *argv]
-    out = _run(wrap(inner), timeout + 15)
+    t0 = _clock()
+    code, out = _run_rc(wrap(inner), timeout + 15)
+    elapsed = _clock() - t0
     if out.startswith(_HELPER_REFUSAL):
         # Namespace or filter vanished between verification and execution: the
         # helper script refused, nothing ran — a block, not tool output.
         raise NetnsError(f"{out} — {_UP_HINT}.")
+    if code in (124, 137) and elapsed >= int(timeout):
+        # GNU `timeout -k 5` killed the tool at the deadline (124 = TERM, 137 = KILL after -k)
+        # AND the deadline really elapsed: an honest timeout — not a tool result, not a block.
+        # C9: the elapsed check matters because `timeout` passes a command's OWN exit code
+        # through — a tool exiting 124/137 well before the deadline is not a deadline kill.
+        # int(timeout) is the deadline `timeout` actually got (str(int(timeout)) above).
+        raise CommandTimeout(out or f"command timed out after {timeout}s")
+    if code == 137:
+        # C9: exit 137 BEFORE the deadline = killed by a signal (OOM, external SIGKILL), not a
+        # clean exit — reported honestly rather than as 'done' (chantier B). An early 124 falls
+        # through on purpose: it is the tool's own exit code, returned with its output.
+        raise CommandFailed(out or "command killed by a signal (exit 137) before its deadline")
+    if code in (126, 127):
+        # C6: GNU `timeout` could not exec the chosen binary (126 = found but not executable,
+        # 127 = not found). A wrapper name or an uninstalled tool reached execution: an honest
+        # execution error, never a tool result ('done').
+        raise CommandNotRunnable(out or f"binary not runnable (exit {code}: not found or not executable)")
     return out
 
 

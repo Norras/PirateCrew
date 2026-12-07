@@ -1,6 +1,7 @@
 """Mission identity and on-disk persistence (missions/<id>/world.json)."""
 import json
 import re
+import shutil
 from datetime import datetime
 from pathlib import Path
 
@@ -55,7 +56,10 @@ def render_report(world) -> str:
         for h in world.in_scope_hosts()
         for s in h.services
     ]
-    tools = [e for e in world.evidence if e.get("kind") == "tool_request"]
+    # R11: a tool now present on PATH is no longer "missing" (the operator installed it since).
+    tools = [e for e in world.evidence if e.get("kind") == "tool_request"
+             and shutil.which(e.get("tool") or "") is None]
+    notes = [e for e in world.evidence if e.get("kind") == "note"]
     L = [
         "# Mission report",
         "",
@@ -87,6 +91,13 @@ def render_report(world) -> str:
             for (h, svc, tech, _fp, port), status in world.technique_ledger.items()
         ],
     ]
+    # R11: Findings — operator notes and attack vectors. The report is the operator artifact
+    # (credentials in clear), so a vector's path/param are admitted here (unlike audit.log).
+    if notes or world.vectors:
+        L += ["", "## Findings"]
+        L += [f"- note: {e.get('detail', '') or e.get('host', '')}" for e in notes]
+        L += [f"- vector: {v.host}:{v.port}/{v.service} {v.vector_kind} {v.path}"
+              + (f" (param {v.param})" if v.param else "") for v in world.vectors]
     if tools:
         L += ["", "## Missing tools", *[f"- {_fmt_tool(e)}" for e in tools]]
     return "\n".join(L) + "\n"

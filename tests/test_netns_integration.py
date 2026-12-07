@@ -107,10 +107,12 @@ def test_widening_scope_opens_exactly_that_address(bench):
 
 
 def test_timeout_is_enforced_inside_the_namespace():
-    # The deadline is applied after privileges are dropped (`timeout`), not
-    # only by subprocess on the caller's side: the command is really killed.
+    # The deadline is applied after privileges are dropped (`timeout`), not only by subprocess on
+    # the caller's side: the command is really killed, and run_isolated now surfaces that as
+    # CommandTimeout (C1/C4) — not a tool result, not a NetnsError.
     start = time.monotonic()
-    netns.run_isolated(["sleep", "300"], timeout=2)
+    with pytest.raises(netns.CommandTimeout):
+        netns.run_isolated(["sleep", "300"], timeout=2)
     assert time.monotonic() - start < 12
     assert _sh("ip", "netns", "pids", netns.NS_NAME).stdout.strip() == ""
 
@@ -163,7 +165,13 @@ def test_wsl_interop_is_closed_inside_the_namespace():
     # Under WSL2, a Windows binary launched from Linux runs on the Windows side,
     # outside any network namespace: `curl.exe` would get out without going through the
     # filter. Interop must therefore be inoperative for isolated commands.
-    out = netns.run_isolated([_WIN_CMD, "/c", "echo", "INTEROP_OK"])
+    # With interop masked, GNU `timeout` cannot exec the Windows PE: it reports 126/127, which
+    # run_isolated now surfaces as CommandNotRunnable (C6). Either outcome — that exception, or a
+    # returned string without INTEROP_OK — proves interop stayed closed.
+    try:
+        out = netns.run_isolated([_WIN_CMD, "/c", "echo", "INTEROP_OK"])
+    except netns.CommandNotRunnable:
+        return
     assert "INTEROP_OK" not in out
 
 

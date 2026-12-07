@@ -1,7 +1,7 @@
 """Binary allowlist: an agent must never launch an interpreter / shell / wrapper."""
 import pytest
 
-from offense.guardrails import INTERPRETERS_DENY, binary_allowed, binary_of
+from offense.guardrails import INTERPRETERS_DENY, binary_allowed, binary_of, classify_binary
 
 ALLOW = {"nmap", "smbclient", "hydra", "gobuster", "dig", "curl"}
 
@@ -120,3 +120,33 @@ def test_non_ascii(name):
 
 def test_windows_path_refused():
     assert binary_allowed("C:\tools\nmap.exe x", {"nmap", "nmap.exe"})[0] is False
+
+
+# --- classify_binary (A3) -------------------------------------------------------
+
+@pytest.mark.parametrize("cmd,code,name", [
+    ("nmap -sV 10.0.0.1", "ok", "nmap"),
+    ("/usr/bin/nmap x", "ok", "nmap"),
+    ("hydra -l x 10.0.0.1 ssh", "ok", "hydra"),
+    ("bash -c x", "deny", "bash"),
+    ("python3.11 -c x", "deny", "python3.11"),       # versioned interpreter: deny, name kept
+    ("foobar --x 10.0.0.1", "not_allowed", "foobar"),
+    ("", "invalid", None),
+    ("nmap x ; id", "invalid", None),                # shell metachar -> unparsable
+    ("./nmap x", "invalid", None),                   # classify the TEMPLATE: a path is invalid,
+    ("/tmp/x/nmap x", "invalid", None),              #   NOT 'not_allowed' (binary_of would hide it)
+])
+def test_classify_binary(cmd, code, name):
+    assert classify_binary(cmd, ALLOW) == (code, name)
+
+
+@pytest.mark.parametrize("cmd,allow", [
+    ("nmap x", ALLOW), ("foobar x", ALLOW), ("bash -c x", ALLOW),
+    ("python3.11 -c x", ALLOW), ("", ALLOW), ("nma\u212a x", ALLOW),
+    ("/tmp/x/nmap x", {"nmap"}), ("/usr/bin/nmap x", {"nmap"}),
+])
+def test_classify_parity_with_binary_allowed(cmd, allow):
+    # The independent mirror agrees with the frozen gate on the yes/no verdict.
+    code, _ = classify_binary(cmd, allow)
+    ok, _ = binary_allowed(cmd, allow)
+    assert (code == "ok") == ok

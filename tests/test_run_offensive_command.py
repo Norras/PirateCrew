@@ -66,6 +66,39 @@ def test_trusted_allow_set_excludes_llm_techniques():
     assert orch._trusted_allow_set(cat) == {"nmap", "hydra", "smbclient"}
 
 
+def test_agent_tool_passes_per_technique_timeout():
+    # C2a: the agentic run_offensive_command tool runs each command with the technique's deadline
+    # (builtin/operator may raise it); for an llm technique the field is ignored (120 s default).
+    wm, creds = _world()
+    seen = {}
+
+    def exe(rendered, timeout=120, **kw):
+        seen["timeout"] = timeout
+        return ("done", "ok")
+
+    def tech(pb, ts):
+        return Technique(id="t", name="t", domain="recon", service="smb", requires=set(),
+                         tool="nmap", command_template="", success_signal="", provided_by=pb,
+                         timeout_s=ts)
+    _mk(wm, creds, exe, tech=tech("builtin", 300)).invoke({"command": "nmap {target}"})
+    assert seen["timeout"] == 300
+    _mk(wm, creds, exe, tech=tech("llm", 600)).invoke({"command": "nmap {target}"})
+    assert seen["timeout"] == 120     # llm: per-technique timeout ignored
+
+
+def test_timeout_partial_output_reaches_reconcile(monkeypatch):
+    # C2: a command killed by its deadline leaves partial output that may carry a finding; that
+    # partial output must reach reconcile_evidence, exactly as a completed command's does — not
+    # only on 'done'. (opens_session stays done-only: a killed command opened no session.)
+    wm, creds = _world()
+    seen = []
+    monkeypatch.setattr(orch, "reconcile_evidence", lambda world, text: seen.append(text) or 0)
+    tool = _mk(wm, creds, Fake([("timeout", "partial banner: admin:Pw1")]))
+    out = tool.invoke({"command": "nmap {target}"})
+    assert "status=timeout" in out                      # honest status surfaced to the agent
+    assert any("admin:Pw1" in t for t in seen)          # partial output reached reconcile_evidence
+
+
 def test_fail_fail_success_persists_each_attempt():
     wm, creds = _world()
     fake = Fake([("done", "nothing"), ("done", "still nothing"), ("done", "found Pwn3d")])
@@ -178,3 +211,27 @@ def test_unfillable_placeholder_refused_without_executing():
     out = t.invoke({"command": "nmap -U {password} {target}"})
     assert "refused" in out and "{password}" in out
     assert fake.calls == [] and _exec_ev(wm) == []
+
+
+def test_audit_logs_real_binary_on_substitution(_isolate):
+    # B4: the audit names the binary ACTUALLY run, not the technique's declared tool. The
+    # agent may substitute a different allowed binary (declared p4, runs nmap).
+    wm, creds = _world()
+    fake = Fake([("done", "ok")])
+    t = _mk(wm, creds, fake, tech=_tech(tool="p4"), allow={"nmap"})
+    t.invoke({"command": "nmap -p {port} {target}"})
+    audit = open(_isolate, encoding="utf-8").read()
+    assert "EXEC_TOOL" in audit and "nmap" in audit
+    assert "p4" not in audit                       # the declared tool is not what ran
+
+
+def test_audit_refusal_hides_secret_in_command_position(_isolate):
+    # B4: a secret placed in argv0 ({password}) makes binary_allowed's reason embed the
+    # (lowercased) secret. The audit must record only a refusal CLASS, never that reason.
+    wm, creds = _world(with_cred=True)
+    fake = Fake([("done", "x")])
+    t = _mk(wm, creds, fake, allow={"nmap"})
+    t.invoke({"command": "{password} -x"})
+    audit = open(_isolate, encoding="utf-8").read()
+    assert "refused:" in audit                     # classified refusal
+    assert SECRET not in audit and SECRET.lower() not in audit

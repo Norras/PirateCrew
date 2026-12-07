@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Stocked lab: brings up the 192.0.2.2 target and runs an HTTP intranet (port 80) and
-# an SMB file server (port 445) on it, both filled with FICTIONAL data.
+# Stocked lab: brings up the 192.0.2.2 target and runs an HTTP intranet (port 80), the same
+# intranet over HTTPS (port 443, throwaway self-signed cert) and an SMB file server (port 445)
+# on it, all filled with FICTIONAL data. The HTTPS service gives the operator web-recon
+# techniques (service: https) a target on the lab.
 #
 #     sudo lab/start.sh             # stays in the foreground; Ctrl-C stops everything
 #
@@ -32,6 +34,11 @@ mkdir -p "$DATA"/samba/{lock,state,cache,pid,private,ncalrpc}
 cp -r "$HERE/www" "$HERE/partage" "$DATA/"
 sed "s|@DATA@|$DATA|g; s|@RUN_AS@|$RUN_AS|g" "$HERE/smb.conf.template" > "$DATA/samba/smb.conf"
 
+# Throwaway self-signed cert for the lab HTTPS service (regenerated each run, never leaves $DATA).
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=$ADDRESS" \
+    -keyout "$DATA/lab-tls.key" -out "$DATA/lab-tls.crt" 2>/dev/null \
+    || { echo "[LAB] openssl failed - is it installed? (apt install openssl)" >&2; exit 1; }
+
 # Account for the "archives" share: the password is the one the intranet leaves lying
 # around in sauvegardes/intranet.conf.bak (single source, no drift).
 ACCOUNT="$(sed -n 's/^utilisateur *= *//p' "$HERE/www/sauvegardes/intranet.conf.bak")"
@@ -43,6 +50,7 @@ printf '%s\n%s\n' "$SECRET" "$SECRET" \
 chown -R "$RUN_AS" "$DATA"
 chmod -R u+rwX,go+rX "$DATA"
 chmod 700 "$DATA/samba/private"
+chmod 600 "$DATA/lab-tls.key"      # private key: owner-only, never world-readable
 
 PIDS=()
 stop_all() {
@@ -59,6 +67,11 @@ trap stop_all INT TERM EXIT
     --directory "$DATA/www" > "$DATA/http.log" 2>&1 < /dev/null &
 PIDS+=($!)
 
+"$PY" -m offense.lab run -- python3 "$HERE/https_server.py" --bind "$ADDRESS" --port 443 \
+    --directory "$DATA/www" --cert "$DATA/lab-tls.crt" --key "$DATA/lab-tls.key" \
+    > "$DATA/https.log" 2>&1 < /dev/null &
+PIDS+=($!)
+
 "$PY" -m offense.lab run -- smbd --foreground --no-process-group \
     --configfile="$DATA/samba/smb.conf" > "$DATA/smbd.out" 2>&1 < /dev/null &
 PIDS+=($!)
@@ -66,11 +79,11 @@ PIDS+=($!)
 sleep 2
 for pid in "${PIDS[@]}"; do
     if ! kill -0 "$pid" 2>/dev/null; then
-        echo "[LAB] A service failed to start - see $DATA/http.log and $DATA/smbd.out" >&2
+        echo "[LAB] A service failed to start - see $DATA/http.log, $DATA/https.log and $DATA/smbd.out" >&2
         exit 1
     fi
 done
 
-echo "[LAB] Intranet: http://$ADDRESS/        Shares: //$ADDRESS/public  //$ADDRESS/archives"
+echo "[LAB] Intranet: http://$ADDRESS/  https://$ADDRESS/   Shares: //$ADDRESS/public  //$ADDRESS/archives"
 echo "[LAB] Services running as \"$RUN_AS\". Logs: $DATA. Ctrl-C to stop everything."
 wait

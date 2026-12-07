@@ -43,3 +43,16 @@ def test_technique_reads_opens_session_flag():
     t = _technique_from_dict({"id": "x", "service": "smb", "opens_session": True})
     assert t.opens_session is True
     assert _technique_from_dict({"id": "y", "service": "smb"}).opens_session is False
+
+
+def test_technique_timeout_s_parsed_validated_defaulted():
+    # C2a/Q5: a per-technique deadline. Valid int in [1, 600] is kept; a bad type or an
+    # out-of-band value becomes None, and the call site falls back to the 120 s default — so a
+    # runaway `timeout_s` cannot hold a hung tool open.
+    from catalog.loader import _technique_from_dict
+    mk = lambda v: _technique_from_dict({"id": "x", "service": "smb", "timeout_s": v})
+    assert mk(300).timeout_s == 300
+    assert mk(1).timeout_s == 1 and mk(600).timeout_s == 600        # band edges kept
+    for bad in (0, -5, 700, "300", 3.5, True, None):
+        assert mk(bad).timeout_s is None                            # bad type / out of band -> None
+    assert _technique_from_dict({"id": "y", "service": "smb"}).timeout_s is None  # absent

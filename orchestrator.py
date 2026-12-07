@@ -12,6 +12,7 @@ import offense.guardrails
 import offense.netns
 import offense.catalog_author
 import offense.toolinstall
+import offense.tool_allowlist
 try:
     import resource
 except ImportError:  # Windows
@@ -240,6 +241,7 @@ class MissionState(TypedDict, total=False):
     netns_missing: bool  # network perimeter absent this cycle: operator/llm path not executable
     resume: bool         # resume after "authorize": direct mission, no LLM routing
     pending_installs: List[str]  # validated packages awaiting operator install this cycle
+    pending_authorizations: List[str]  # present binaries awaiting operator allowlist approval (A3)
 
 
 llm = ChatAnthropic(model="claude-sonnet-4-6")
@@ -1001,6 +1003,15 @@ def nmap_discover(hosts, tcp_ports, run=None, which=shutil.which) -> tuple[set[s
         out = run(nmap_discovery_argv(targets, tcp_ports), timeout=NMAP_DISCOVERY_TIMEOUT)
     except offense.netns.NetnsError as exc:
         return set(), f"network perimeter unavailable ({exc})"
+    except offense.netns.CommandTimeout:
+        # C1: run_isolated raises CommandTimeout (NOT a NetnsError) on a deadline kill. A timed-out
+        # discovery pass is a skip — the mission continues — never an exception that aborts node_recon.
+        return set(), "nmap timed out"
+    except offense.netns.CommandFailed:
+        # C6/C9: run_isolated also raises CommandNotRunnable (binary not runnable, exit 126/127) and
+        # CommandFailed (signal kill before the deadline) — siblings of CommandTimeout under the
+        # shared base. Also a skip, never an exception that escapes node_recon.
+        return set(), "nmap could not run"
     if "raw socket" in out or "requires root privileges" in out:
         return set(), "nmap could not open raw sockets"
     up = parse_nmap_up(out, targets)
@@ -1085,6 +1096,10 @@ def nmap_identify(pairs, run=None, which=shutil.which):
         out = run(nmap_sv_argv(hosts, [p for _, p in pairs]), timeout=NMAP_SV_TIMEOUT)
     except offense.netns.NetnsError as exc:
         return {}, f"network perimeter unavailable ({exc})"
+    except offense.netns.CommandTimeout:   # C1: deadline kill is a skip, not a crash (see nmap_discover)
+        return {}, "nmap timed out"
+    except offense.netns.CommandFailed:   # C6/C9: not-runnable / signal kill — a skip too (see nmap_discover)
+        return {}, "nmap could not run"
     except OSError as exc:          # e.g. E2BIG on a huge -p list: never escape node_recon
         return {}, f"nmap could not start ({exc})"
     found = parse_nmap_sv(out, set(pairs))
@@ -1487,11 +1502,15 @@ def _authorable_services(world: WorldModel, catalog) -> List[str]:
     return [s for s in _dry_services(world, catalog, []) if _author_attempts(world, s) < _author_tries()]
 
 
-def _runnable_tasks(tasks, catalog, netns_missing: bool) -> List[Dict[str, Any]]:
+def _runnable_tasks(tasks, catalog, netns_missing: bool, world) -> List[Dict[str, Any]]:
     """The planned tasks that would actually execute this cycle. A task stays planned
     without being runnable when its tool is missing (Option Y escalation), when the
-    network perimeter is absent (operator/llm path), or in propose-only (an llm
-    technique is proposed, never executed)."""
+    network perimeter is absent (operator/llm path), in propose-only (an llm technique
+    is proposed, never executed), or — A3, invariant 8 — when an `llm` technique's own
+    binary is neither trusted nor operator-authorised (it must clear the authorisation
+    gate first). `world` is MANDATORY: the allow set is computed inside (via
+    `_llm_tool_verdict`) so the route and decide share ONE verdict — a disagreement
+    between them was livelock #2."""
     runnable = []
     for t in tasks:
         tech = technique_by_id(catalog, t["technique_id"])
@@ -1500,6 +1519,8 @@ def _runnable_tasks(tasks, catalog, netns_missing: bool) -> List[Dict[str, Any]]
         if netns_missing and tech.provided_by in ("operator", "llm"):
             continue
         if is_propose_only() and tech.provided_by == "llm":
+            continue
+        if tech.provided_by == "llm" and _llm_tool_verdict(tech, catalog, world)[0] != "ok":
             continue
         runnable.append(t)
     return runnable
@@ -1515,7 +1536,7 @@ def _author_turn(world: WorldModel, catalog, tasks, netns_missing: bool) -> List
     while the route only looked at RUNNABLE tasks — a planned-but-blocked technique
     starved the author and the route looped on a decide that did nothing, up to the
     cycle cap."""
-    if netns_missing or _runnable_tasks(tasks, catalog, netns_missing):
+    if netns_missing or _runnable_tasks(tasks, catalog, netns_missing, world):
         return []
     return _authorable_services(world, catalog)
 
@@ -1540,18 +1561,24 @@ def _execute_excerpt(world: WorldModel, tech_id: str, host: str,
     tool, out-of-scope literal): the reason, so the author stops re-proposing the
     same unusable template."""
     raw = ""
+    raw_rendered = ""     # N2: raw of the last execute evidence carrying a real `rendered` command
     reason = ""
     for e in world.evidence:
         if e.get("technique") != tech_id or e.get("host") != host:
             continue
         if e.get("phase") == "execute":
             raw = e.get("raw", "") or ""
+            if e.get("rendered"):
+                raw_rendered = raw
         elif e.get("kind") == "missing_input":
             reason = f"not executed: required input(s) not available: {e.get('fields', '')}"
         elif e.get("kind") == "tool_request":
             reason = f"not executed: required tool missing: {e.get('tool', '')}"
         elif e.get("kind") == "out_of_scope":
             reason = f"not executed: host(s) out of scope: {e.get('literals', '')}"
+    # Prefer the REAL last command's output (evidence with `rendered`) over the agent's final
+    # summary evidence (no `rendered`): the summary rarely carries the content the author needs.
+    raw = raw_rendered or raw
     if not raw:
         return reason or "(no output captured)"
     cleaned = _redact(str(raw).replace("\n", " ").replace("\r", " "), secrets)
@@ -1588,7 +1615,7 @@ def _rag_for_author(service: str, search=None) -> str:
         return ""
 
 
-def _author_context(world: WorldModel, service: str, extra: str = "") -> str:
+def _author_context(world: WorldModel, service: str, extra: str = "", allow=()) -> str:
     """Real mission context for the LLM author of a technique on `service`.
 
     Assembled from the WorldModel: version(s)/port(s) of the targeted service on
@@ -1618,6 +1645,18 @@ def _author_context(world: WorldModel, service: str, extra: str = "") -> str:
     principals = [c.principal for c in world.creds_applicable(service)]
     lines.append("Available credentials (principals): "
                  + (", ".join(principals) if principals else "none"))
+    # A4: tell the author, factually, what is executable. A technique whose tool is not here
+    # cannot run — it would block until the operator authorises it (A3).
+    allowed = _announced_binaries(allow)   # C6: drop Python-wrapper names (not runnable binaries)
+    lines.append("Executable binaries (operator allowlist): "
+                 + (", ".join(allowed) if allowed else "none")
+                 + ". Shells/interpreters/wrappers (bash, python, nc, ...) are NEVER executable; "
+                 "a tool not on this list is refused until the operator authorises it.")
+    _declined = sorted({e.get("tool", "") for e in world.evidence
+                        if e.get("kind") == "tool_allow_declined" and e.get("tool")})
+    if _declined:
+        lines.append("Tools the operator REFUSED this mission (do not propose them): "
+                     + ", ".join(_declined))
     tried: List[str] = []
     for (h_ip, svc, tech_id, _fp, port), status in world.technique_ledger.items():
         if svc != service:
@@ -1705,7 +1744,8 @@ def node_decide(state: MissionState, config):
                 world.add_evidence({"kind": "llm_author_failed", "service": _svc,
                                     "reason": _redact(reason, _secrets)})
             tech = offense.catalog_author.author_technique(
-                svc, _author_context(world, svc, extra=_rag_for_author(svc)),
+                svc, _author_context(world, svc, extra=_rag_for_author(svc),
+                                     allow=_trusted_allow_set(_effective_catalog(thread_id), world)),
                 _author_invoke,
                 on_reject=_record_reject, on_fail=_record_fail, **kw)
             if tech:
@@ -1738,17 +1778,56 @@ def node_decide(state: MissionState, config):
     return {"planned": tasks, "rag_context": rag}
 
 
-def _trusted_allow_set(catalog) -> set[str]:
-    """Binaires autorises pour l'executeur agentique : UNIQUEMENT les outils des techniques de
-    CONFIANCE (builtin + operator), plus les binaires des wrappers Python du registre. Une
-    technique `llm` n'ajoute JAMAIS son outil a l'allowlist (le LLM ne doit pas pouvoir etendre
-    la barriere) : il n'est utilisable que s'il figure deja parmi les outils de confiance."""
+def _tool_catalog_names() -> set[str]:
+    """Lowercased names of the Python wrapper tools in TOOL_CATALOG (http_get, tcp_port_check, ...).
+    A builtin technique may declare one as its `tool`, so it can enter the trusted allow set — but
+    it is NOT an executable binary: run_offensive_command would 127 on it. C6: never announce one as
+    executable."""
+    from tools.registry import TOOL_CATALOG   # lazy: avoid an import cycle
+    return {getattr(t, "name", "").lower() for tools in TOOL_CATALOG.values() for t in tools
+            if getattr(t, "name", "")}
+
+
+def _announced_binaries(allow) -> list[str]:
+    """The allow set as announced to the agent/author (A4): operator-authorised binaries, sorted,
+    minus the Python wrapper names (C6) — a name the executor could never actually run as a binary."""
+    wrappers = _tool_catalog_names()
+    return sorted(a for a in (allow or ()) if a and a.lower() not in wrappers)
+
+
+def _trusted_allow_set(catalog, world=None) -> set[str]:
+    """Binaires autorises pour l'executeur agentique : les outils des techniques de CONFIANCE
+    (builtin + operator), les binaires des wrappers Python du registre, l'allowlist persistante
+    approuvee par l'operateur (offense.tool_allowlist) et les outils autorises pour CETTE mission
+    (evidences `tool_allowed` du `world`, A3). Une technique `llm` n'ajoute JAMAIS son outil : le
+    LLM ne doit pas pouvoir etendre la barriere ; seul l'operateur le fait. Le deny-list prime
+    toujours (verifie dans binary_allowed) et les entrees du fichier sont validees au chargement."""
     allow = {os.path.basename((t.tool or "").strip()).lower()
              for t in catalog
              if (t.tool or "").strip() and t.provided_by in ("builtin", "operator")}
     allow.discard("")
     allow |= {"nmap", "smbclient"}   # binaires lances par les wrappers Python de TOOL_CATALOG
+    allow |= offense.tool_allowlist.load_allowed_tools()   # allowlist persistante de l'operateur
+    if world is not None:
+        # Outils autorises pour CETTE mission par l'operateur (A2/A3). On ne fait confiance qu'aux
+        # evidences marquees `via` par le gate/les fonctions d'enregistrement (install/prompt) :
+        # un outil agentique comme report_finding peut ecrire une evidence de `kind` arbitraire
+        # mais JAMAIS ce champ `via`, donc le LLM ne peut pas forger une autorisation (D1 : seul
+        # l'operateur etend l'allowlist). Le deny-list prime de toute facon dans binary_allowed.
+        allow |= {e.get("tool", "").lower() for e in world.evidence
+                  if e.get("kind") == "tool_allowed" and e.get("tool")
+                  and e.get("via") in ("install", "prompt")}
+        allow.discard("")
     return allow
+
+
+def _llm_tool_verdict(tech, catalog, world):
+    """Classify an `llm` technique's OWN binary against the trusted allow set (A3). Returns
+    `(code, binary)` from `classify_binary`. Shared by `node_execute`'s pre-check and
+    `_runnable_tasks` so the two NEVER disagree (that disagreement was livelock #2). Classifies
+    the `command_template` itself — a path like `./x` stays 'invalid', never 'not_allowed'."""
+    return offense.guardrails.classify_binary(
+        tech.command_template or "", _trusted_allow_set(catalog, world))
 
 
 def _tech_attempts() -> int:
@@ -1758,6 +1837,24 @@ def _tech_attempts() -> int:
         return max(1, int(os.environ.get("PIRATECREW_TECH_ATTEMPTS", "3")))
     except ValueError:
         return 3
+
+
+def _refusal_class(reason: str) -> str:
+    """Short, secret-free class for a binary refusal — the audit and the operator detail log
+    THIS, never the raw reason, which echoes argv0 (a secret may sit in command position). (B2/B4)"""
+    return "deny" if "interpreter/shell/wrapper" in reason else "not_allowed"
+
+
+_DEFAULT_EXEC_TIMEOUT = 120
+
+
+def _tech_timeout(tech) -> int:
+    """Per-technique execution deadline in seconds (C2a/Q5). operator/builtin techniques may set
+    `timeout_s` (validated to [1, 600] by the loader); the LLM author never does — a hung tool it
+    chose would otherwise stay open as long as it liked — so llm techniques always get the default."""
+    if getattr(tech, "provided_by", "") == "llm":
+        return _DEFAULT_EXEC_TIMEOUT
+    return getattr(tech, "timeout_s", None) or _DEFAULT_EXEC_TIMEOUT
 
 
 def make_run_offensive_command_tool(world, tech, host, port, creds, context, allow,
@@ -1799,27 +1896,33 @@ def make_run_offensive_command_tool(world, tech, host, port, creds, context, all
         if not ok_fields:
             # Fail-visible refusal (counts against the budget), never the raw template:
             # closes both the secret-fragmentation trick and the unfillable placeholder.
-            _audit_event("EXEC_TOOL", f"{tech.tool or tech.id} -> refused")
+            _audit_event("EXEC_TOOL", f"{tech.tool or tech.id} -> refused:fields")
+            state.setdefault("refusals", []).append("fields")   # B2: nothing executed
             return _redact(f"[attempt {n}/{max_attempts}] refused: {why}.", secrets)
         rendered = command.format(**subs)   # fields validated (bare + known): no .format tricks
-        ok, reason = offense.guardrails.binary_allowed(rendered, allow)
+        ok, b = offense.guardrails.binary_allowed(rendered, allow)   # b: the binary if ok, else the reason
         if not ok:
-            _audit_event("EXEC_TOOL", f"{tech.tool or tech.id} -> refused")
-            # _redact: `reason` echoes argv0 derived from the rendered command, which could
-            # be a credential the agent placed in command position — never hand it back raw.
-            return _redact(f"[attempt {n}/{max_attempts}] refused: {reason}. "
+            _cls = _refusal_class(b)
+            _audit_event("EXEC_TOOL", f"{tech.tool or tech.id} -> refused:{_cls}")
+            state.setdefault("refusals", []).append(_cls)   # B2: nothing executed
+            # _redact: the reason (`b`) echoes argv0 derived from the rendered command, which
+            # could be a credential the agent placed in command position — never hand it back raw.
+            return _redact(f"[attempt {n}/{max_attempts}] refused: {b}. "
                            "Use an allowed catalog binary.", secrets)
-        status, raw = execute(rendered, timeout=120)
+        status, raw = execute(rendered, timeout=_tech_timeout(tech))
+        state.setdefault("statuses", []).append(status)   # B2: per-attempt outcome, for node_execute
         if status == "blocked_no_netns":
             state["netns_block"] = True
         else:
             state["ran"] = True
         world.add_evidence({"phase": "execute", "technique": tech.id, "host": host,
                             "rendered": rendered, "raw": raw, "status": status, "attempt": n})
-        _audit_event("EXEC_TOOL", f"{tech.tool or tech.id} -> {status}")   # structurel : jamais l'argv
-        if status == "done":
+        _audit_event("EXEC_TOOL", f"{b} -> {status}")   # B4: the binary REALLY run (allowlisted), never a secret
+        if status in ("done", "timeout"):
+            # C2: a 'timeout' leaves partial output that may carry a finding — reconcile it too, not
+            # only on 'done'. opens_session stays done-only: a killed command opened no session.
             reconcile_evidence(world, raw)
-            if tech.opens_session and tech.success_signal and tech.success_signal in (raw or ""):
+            if status == "done" and tech.opens_session and tech.success_signal and tech.success_signal in (raw or ""):
                 world.add_session(Session(host=host, channel=(tech.tool or tech.id),
                                           via_cred=(creds[0].principal if creds else None),
                                           authorized=False))
@@ -1830,6 +1933,41 @@ def make_run_offensive_command_tool(world, tech, host, port, creds, context, all
         return f"[attempt {n}/{max_attempts}] status={status}\n{out}"
 
     return run_offensive_command
+
+
+def _not_executed_detail(off_state: dict) -> str:
+    """Honest detail for an agent technique where no attempt completed: it says WHY nothing
+    ran (refusals by class, execution errors, or no command at all), so the operator does
+    not read an empty result as a real negative finding (R10 / B2)."""
+    from collections import Counter
+    refusals = off_state.get("refusals", [])
+    statuses = off_state.get("statuses", [])
+    parts = []
+    if refusals:
+        by = ", ".join(f"{cls}×{k}" for cls, k in sorted(Counter(refusals).items()))
+        parts.append(f"{len(refusals)} attempt(s) refused ({by})")
+    n_err = statuses.count("error")
+    if n_err:
+        parts.append(f"{n_err} execution error(s)")
+    # C7: commands submitted then stopped by a guardrail (blocked_out_of_scope / blocked_shell_meta
+    # / blocked_destructive, or a vanished perimeter) WERE launched — count them by class so the
+    # operator does not read "no command was launched" when a guardrail did the stopping.
+    blocked = Counter(s for s in statuses if s.startswith("blocked_"))
+    if blocked:
+        by = ", ".join(f"{cls}×{k}" for cls, k in sorted(blocked.items()))
+        parts.append(f"{sum(blocked.values())} command(s) blocked ({by})")
+    if not parts:
+        parts.append("no command was launched")
+    return "Technique not executed: " + "; ".join(parts) + "."
+
+
+# LangGraph's create_react_agent emits this as the final message when it hits `recursion_limit`.
+# It is a control sentinel, never a result — R6 replaces it with a summary of the tool output.
+_REACT_RECURSION_SENTINEL = "Sorry, need more steps to process this request."
+
+# Mandatory tools every task agent carries (agents/dynamic_agent.py) that execute NOTHING against
+# a target: their output is not a real command's output and must not keep a technique at 'done'.
+_BOOKKEEPING_TOOLS = {"report_finding", "log_audit_event", "scope_check"}
 
 
 def node_execute(state: MissionState, config):
@@ -1888,7 +2026,7 @@ def node_execute(state: MissionState, config):
                 continue
             rendered = _render_template(tech.command_template, task["host"], port, creds=creds,
                                         context=_ctx)
-            status, raw = offense.executor.execute_command(rendered, timeout=120)
+            status, raw = offense.executor.execute_command(rendered, timeout=_tech_timeout(tech))
             world.add_evidence({"phase": "execute", "technique": tech.id, "host": task["host"],
                                 "raw": raw, "rendered": rendered})
             if status == "done":
@@ -1932,12 +2070,28 @@ def node_execute(state: MissionState, config):
                                 "port": port, "inputs_fp": inputs_fp,
                                 "status": "blocked_missing_input", "detail": detail})
                 continue
+            # A3 pre-check (llm ONLY): classify the technique's own binary against the trusted
+            # allow set (operator-authorised tools included, A1). Non-'ok' means the agentic
+            # executor would always refuse it, so we never launch the agent: deny/invalid or an
+            # unsafe name -> set aside at integrate (never offered); a plain unknown binary ->
+            # blocked_tool_not_allowed, which integrate turns into an authorisation request.
+            _code, _bin = _llm_tool_verdict(tech, _effective_catalog(thread_id), world)
+            if _code != "ok":
+                _deny = (_code in ("deny", "invalid")
+                         or not offense.toolinstall.valid_tool_name(_bin or ""))
+                reports.append({"technique": tech.id, "host": task["host"], "service": task["service"],
+                                "port": port, "inputs_fp": inputs_fp,
+                                "status": "blocked_tool_not_allowed", "tool": (_bin or tech.tool or ""),
+                                "deny": _deny, "provided_by": "llm",
+                                "detail": ("Tool not authorised for this mission: "
+                                           f"{_bin or tech.tool or '(unparsable)'}")})
+                continue
         # Agent path (llm + builtin): ReAct agent equipped with run_offensive_command.
         from agents.dynamic_agent import build_task_agent
         domain = SERVICE_DOMAIN.get(task["service"], tech.domain or "network")
         creds = world.creds_applicable(task["service"])
         _ctx = task.get("context") or None
-        allow = _trusted_allow_set(_effective_catalog(thread_id))
+        allow = _trusted_allow_set(_effective_catalog(thread_id), world)
         off_state = {}
         off_tool = make_run_offensive_command_tool(world, tech, task["host"], port, creds,
                                                    _ctx, allow, state=off_state)
@@ -1945,6 +2099,8 @@ def node_execute(state: MissionState, config):
         ctx = (f"OBJECTIVE: run the technique '{tech.id}' ({tech.name}) on "
                f"{task['host']}:{port} / service {task['service']}, WITHIN the scope. "
                f"Expected tool: {tech.tool or '(provided tools)'}. "
+               f"Executable binaries (allowlist): {', '.join(_announced_binaries(allow)) or '(none)'}; "
+               "shells/interpreters/wrappers are never allowed. "
                f"Applicable CREDS: {[c.principal for c in creds] or 'none'}. "
                f"RAG: {(state.get('rag_context') or '')[:800]}. "
                "Use run_offensive_command, whose `command` is a TEMPLATE; start from "
@@ -1959,27 +2115,83 @@ def node_execute(state: MissionState, config):
                  f"Starting template: {start}")
         _attempts = _tech_attempts()
         try:
+            # R6: enough ReAct steps for `_attempts` tool calls AND their reasoning/retries, so the
+            # agent summarises instead of dying on the recursion limit (which surfaces the sentinel).
             result = agent.invoke({"messages": [("user", query)]},
-                                  config={"recursion_limit": 2 * _attempts + 6})
+                                  config={"recursion_limit": 6 * _attempts + 12})
             raw = result["messages"][-1].content
-            # What the tools actually returned (the LLM summary may omit
-            # the content read): feeds node_integrate's findings back-stop.
+            # What the tools actually returned (the LLM summary may omit the content read): feeds
+            # node_integrate's findings back-stop AND the honest-status signal below. The mandatory
+            # bookkeeping tools (scope_check/report_finding/log_audit_event) execute nothing, so
+            # their output must not count as a real command's output — otherwise a technique whose
+            # agent only logged/reported would be reported 'done' though nothing ran (R10/RF5). A
+            # nameless message (test fakes) has name None, so it still counts as real.
             tool_output = "\n".join(str(m.content) for m in result["messages"]
-                                    if getattr(m, "type", "") == "tool")
+                                    if getattr(m, "type", "") == "tool"
+                                    and getattr(m, "name", None) not in _BOOKKEEPING_TOOLS)
+            # C2: output from tools OTHER than run_offensive_command (and other than bookkeeping) is a
+            # real finding source that must SURVIVE a status downgrade — unlike run_offensive_command's
+            # own refusal messages, which are not useful output (hence the blanking below).
+            other_output = "\n".join(str(m.content) for m in result["messages"]
+                                     if getattr(m, "type", "") == "tool"
+                                     and getattr(m, "name", None) not in _BOOKKEEPING_TOOLS
+                                     and getattr(m, "name", None) != "run_offensive_command")
             status = "done"
+            if isinstance(raw, str) and raw.strip() == _REACT_RECURSION_SENTINEL:
+                # The agent ran out of steps before summarising. Never surface LangGraph's control
+                # sentinel as the result: summarise what the tools returned (R6). The honest-status
+                # derivation below still downgrades to not_executed if nothing actually ran.
+                _summ = (tool_output or "").strip()
+                raw = ("Agent reached its step limit; tool output so far:\n" + _summ
+                       if _summ else _REACT_RECURSION_SENTINEL)
         except Exception as exc:  # noqa: BLE001
             raw = f"{type(exc).__name__}: {exc}"
             tool_output = ""
+            other_output = ""
             status = "error"
-        # Fail-closed: if every executor attempt was refused for a missing network perimeter
-        # (netns down) and nothing actually ran, the technique did NOT execute. Report
-        # blocked_no_netns so node_integrate keeps it replannable (not 'tried'), warns the
-        # operator, and skips reconcile (the netns message cites scope addresses). Mirrors
-        # the deterministic path. (Covers run_offensive_command attempts.)
-        if status == "done" and off_state.get("netns_block") and not off_state.get("ran"):
-            status = "blocked_no_netns"
-            raw = "Network perimeter (netns) missing: technique not executed."
-            tool_output = ""
+        # Honest status (R10): the agent returning without raising is NOT proof that a
+        # command ran. Derive the report from what run_offensive_command actually did.
+        # A builtin technique that used OTHER tools (http_get, …) and got output counts as 'done'
+        # ONLY when run_offensive_command was never called (the final else below). If an offensive
+        # attempt WAS made but every one was refused or killed, the technique is reported honestly
+        # (not_executed/timeout) even when another tool returned content: that content is still kept
+        # and reconciled (C2/C2-bis), it just is not proof the technique's own command ran. Then
+        # node_integrate records the honest label (loop-safe) instead of a false 'done'. One that
+        # ran nothing at all is likewise honest. Mirrors the deterministic path.
+        # C2: a downgrade (timeout/not_executed) preserves `other_output` so a finding read by
+        # another tool still reaches reconciliation; only run_offensive_command's refusal/kill
+        # messages are dropped. The killed command's own partial output is reconciled in-tool.
+        if status == "done":
+            _statuses = off_state.get("statuses", [])
+            if "done" in _statuses:
+                pass   # at least one run_offensive_command attempt completed — a real 'done'
+            elif off_state.get("netns_block") and not off_state.get("ran"):
+                # every executed attempt hit a missing perimeter, nothing ran
+                status = "blocked_no_netns"
+                raw = "Network perimeter (netns) missing: technique not executed."
+                tool_output = ""
+            elif "timeout" in _statuses:
+                # nothing completed and at least one attempt was killed by its deadline:
+                # 'timeout', never 'done' (a timeout sets ran=True, so the netns check misses it).
+                _n_to, _n_err = _statuses.count("timeout"), _statuses.count("error")
+                status = "timeout"
+                raw = ("No attempt completed: " + f"{_n_to} timed out"
+                       + (f", {_n_err} errored" if _n_err else "") + ".")
+                tool_output = other_output   # C2: killed command's partial output was reconciled in-tool
+            elif _statuses or off_state.get("refusals") or not (tool_output or "").strip():
+                # offensive attempts only refused/errored, or no command AND no other tool
+                # returned anything: nothing ran.
+                status = "not_executed"
+                raw = _not_executed_detail(off_state)
+                tool_output = other_output   # C2: other-tool findings survive; refusal msgs excluded
+                if (other_output or "").strip():
+                    # C2-bis: the technique's own command did not run, but another tool returned
+                    # content that WAS kept and reconciled — say so (size only, never the content)
+                    # so the report does not read as "nothing obtained".
+                    raw += (f" Content obtained by another tool was kept and reconciled "
+                            f"({len(other_output)} chars).")
+            # else: run_offensive_command was never called but another tool produced output
+            #       (e.g. a builtin web technique via http_get) — a genuine 'done'.
         world.add_evidence({"phase": "execute", "technique": tech.id, "host": task["host"], "raw": raw})
         reports.append({"technique": tech.id, "host": task["host"], "service": task["service"],
                         "port": port, "inputs_fp": inputs_fp, "status": status, "detail": raw,
@@ -2000,25 +2212,53 @@ def _declined_tools(world: WorldModel) -> set:
             if e.get("kind") == "tool_install_declined" and e.get("tool")}
 
 
+def _authz_declined_tools(world: WorldModel) -> set:
+    """Binaries the operator refused to AUTHORISE this mission (evidence `tool_allow_declined`):
+    set aside, never re-offered (A3) — mirrors `_declined_tools` for the authorisation path."""
+    return {e.get("tool", "") for e in world.evidence
+            if e.get("kind") == "tool_allow_declined" and e.get("tool")}
+
+
 def _record_install_decisions(world: WorldModel, decisions: dict) -> None:
-    """Set aside each refused/failed tool (A3) as `tool_install_declined`. An
-    `installed` tool is recorded nowhere — it becomes available and is replanned
-    normally at `decide`."""
+    """Record each install decision (A2). An `installed` tool is authorised for THIS mission
+    (`tool_allowed`, so `_trusted_allow_set(world)` admits it) — installing vaut autoriser. A
+    `declined`/`failed` tool is set aside (`tool_install_declined`) so it is not re-offered."""
     for tool, outcome in (decisions or {}).items():
-        if tool and outcome in ("declined", "failed"):
+        if not tool:
+            continue
+        if outcome == "installed":
+            world.add_evidence({"kind": "tool_allowed", "tool": tool, "via": "install"})
+        elif outcome in ("declined", "failed"):
             world.add_evidence({"kind": "tool_install_declined", "tool": tool})
+
+
+def _record_authorizations(world: WorldModel, decisions: dict) -> None:
+    """Record each tool-authorisation decision (A3). `allowed` -> evidence `tool_allowed(via=prompt)`
+    so `_trusted_allow_set(world)` admits it this mission (drive_mission also persists it to the
+    allowlist via `allow_writer`); `allow_declined` -> `tool_allow_declined` (set aside, not
+    re-offered)."""
+    for tool, outcome in (decisions or {}).items():
+        if not tool:
+            continue
+        if outcome == "allowed":
+            world.add_evidence({"kind": "tool_allowed", "tool": tool, "via": "prompt"})
+        elif outcome == "allow_declined":
+            world.add_evidence({"kind": "tool_allow_declined", "tool": tool})
 
 
 def node_integrate(state: MissionState, config):
     thread_id = config["configurable"]["thread_id"]
     world = get_world(thread_id)
     reports = state.get("execution_reports", [])
-    # Mark "tried" what ran (done/error) or was guardrail-blocked (avoids re-spinning).
+    # Record every outcome so the loop never re-spins it (is_tried = any ledger entry):
+    # what ran (done/error) or was security-blocked -> "tried"; what never ran (timeout,
+    # not_executed, blocked_missing_input) -> its own honest label (B2/B3).
     # A technique blocked on a MISSING TOOL stays replannable (Option Y: install +
     # relaunch) UNLESS the tool can't be auto-installed (invalid package name) or was
     # refused/failed — then it is set aside for the run (`set_aside_tool`) so it stops
     # spinning the loop to the cycle cap (A3). Keyed by (inputs, port).
     declined = _declined_tools(world)
+    authz_declined = _authz_declined_tools(world)
     for report in reports:
         status = report.get("status")
         if status == "blocked_missing_tool":
@@ -2027,11 +2267,26 @@ def node_integrate(state: MissionState, config):
                 world.mark_technique(report["host"], report["service"], report["technique"],
                                      report.get("inputs_fp", ""), status="set_aside_tool",
                                      port=int(report.get("port", 0) or 0))
+        elif status == "blocked_tool_not_allowed":
+            # A3: a present binary the operator has not authorised. Unauthorisable (deny-listed /
+            # invalid / unsafe name) OR already refused this mission -> set aside so it stops
+            # spinning the loop; otherwise it stays replannable and is offered at the gate below.
+            tool = report.get("tool", "")
+            if report.get("deny") or tool in authz_declined:
+                world.mark_technique(report["host"], report["service"], report["technique"],
+                                     report.get("inputs_fp", ""), status="set_aside_tool",
+                                     port=int(report.get("port", 0) or 0))
         elif status in ("done", "error", "blocked_destructive",
-                        "blocked_out_of_scope", "blocked_shell_meta",
-                        "blocked_missing_input"):
+                        "blocked_out_of_scope", "blocked_shell_meta"):
             world.mark_technique(report["host"], report["service"], report["technique"],
                                  report.get("inputs_fp", ""), status="tried",
+                                 port=int(report.get("port", 0) or 0))
+        elif status in ("timeout", "not_executed", "blocked_missing_input"):
+            # Attempted this cycle but nothing ran to completion: record it with its HONEST
+            # label so the loop does not re-spin it (is_tried = any ledger entry, world_model.py)
+            # without claiming 'tried'/'done' (R10 / B2 / B3).
+            world.mark_technique(report["host"], report["service"], report["technique"],
+                                 report.get("inputs_fp", ""), status=status,
                                  port=int(report.get("port", 0) or 0))
     # R1 back-stop: recovers creds/hosts from raw outputs. A "network perimeter
     # absent" block is not tool output: its message (which cites scope
@@ -2109,6 +2364,32 @@ def node_integrate(state: MissionState, config):
         if (tool and offense.toolinstall.valid_package_name(tool)
                 and tool not in declined and tool not in pending_installs):
             pending_installs.append(tool)
+    # Install-on-approval's A3 twin: present binaries the operator has not authorised. Same
+    # filters as pending_installs; only a VALID command token (§ 4.4) and a not-yet-refused tool
+    # is offered — a deny-listed/invalid/unsafe one is already set aside above, never shown.
+    authz_declined = _authz_declined_tools(world)
+    pending_authorizations: List[str] = []
+    for r in reports:
+        if r.get("status") != "blocked_tool_not_allowed" or r.get("deny"):
+            continue
+        pb = r.get("provided_by", "")
+        if is_propose_only() and pb == "llm":
+            continue
+        if _netns_missing and pb in ("operator", "llm"):
+            continue
+        tool = r.get("tool", "")
+        if (tool and offense.toolinstall.valid_tool_name(tool)
+                and tool not in authz_declined and tool not in pending_authorizations):
+            pending_authorizations.append(tool)
+    # C5 / §4.4: present binaries the operator has not authorised are NOT set aside (invariant 9) —
+    # the technique stays replannable. Name them and say how to authorise them, in BOTH modes
+    # (mirrors the missing-tool escalation), so a non-interactive run does not end "Exhausted"
+    # without telling the operator what to allow. The interactive gate still prompts in addition.
+    if pending_authorizations:
+        names = " ; ".join(f"`{t}`" for t in pending_authorizations)
+        summary += ("\n⚠ Techniques waiting for operator authorisation of a present binary: " + names +
+                    ". Authorise it/them: relaunch interactively and approve at the [OUTIL] prompt, or "
+                    "add the name to catalog/operator/allowed-tools.txt, then relaunch.")
     # "Network perimeter absent" escalation: same contract as the missing tool —
     # operator/llm techniques are NOT marked (replannable once the namespace
     # is in place), the operator is warned once per cycle.
@@ -2123,7 +2404,7 @@ def node_integrate(state: MissionState, config):
     except Exception as e:  # best-effort persistence: never interrupt the mission
         print(f"[MISSION] warning: persistence failed ({type(e).__name__})")
     return {"cycle": cycle, "final_response": summary, "netns_missing": bool(netns_blocked),
-            "pending_installs": pending_installs}
+            "pending_installs": pending_installs, "pending_authorizations": pending_authorizations}
 
 
 def route_after_integrate(state: MissionState) -> Literal["continue", "finish", "install_gate"]:
@@ -2144,12 +2425,13 @@ def route_after_integrate(state: MissionState) -> Literal["continue", "finish", 
         cat = _effective_catalog(thread_id)
         netns_missing = bool(state.get("netns_missing"))
         tasks = plan_tasks(world, cat)
-        if not _runnable_tasks(tasks, cat, netns_missing):
+        if not _runnable_tasks(tasks, cat, netns_missing, world):
             # An installable tool blocks a technique: ask the operator (gate) FIRST.
             # Installed -> the technique runs; refused/failed -> it is set aside at the
             # next integrate. Either way the block is resolved before the author is
             # handed more work. OFF in non-interactive runs.
-            if is_install_gate() and state.get("pending_installs"):
+            if is_install_gate() and (state.get("pending_installs")
+                                      or state.get("pending_authorizations")):
                 return "install_gate"
             # Catalog exhausted on a service: decide hands over to the LLM author (up
             # to the per-service author-tries cap), unless nothing it would write could
@@ -2163,14 +2445,30 @@ def route_after_integrate(state: MissionState) -> Literal["continue", "finish", 
 
 
 def install_gate(state: MissionState, config):
-    """Pure gate node: interrupt the mission with the packages awaiting install,
-    then (on resume) record the operator's per-package decisions. The apt call
-    itself lives in the REPL (`drive_mission`), NEVER here — so re-executing this
-    node on resume replays no side effect. Routes back to `decide`."""
-    decisions = interrupt(state.get("pending_installs", []))
+    """Pure gate node: interrupt the mission with the packages awaiting install AND the present
+    binaries awaiting allowlist approval, then (on resume) record the operator's per-item
+    decisions. The apt call and the allowlist write live in the REPL (`drive_mission`), NEVER
+    here — so re-executing this node on resume replays no side effect. Routes back to `decide`."""
+    decisions = interrupt({"installs": state.get("pending_installs", []),
+                           "authorizations": state.get("pending_authorizations", [])}) or {}
+    if "installs" in decisions or "authorizations" in decisions:
+        installs_dec = decisions.get("installs", {}) or {}
+        authz_dec = decisions.get("authorizations", {}) or {}
+    else:                                       # legacy flat {pkg: status} resume (install-only)
+        installs_dec, authz_dec = decisions, {}
     world = _MISSIONS.get(config["configurable"]["thread_id"])
     if world is not None:
-        _record_install_decisions(world, decisions or {})
+        _record_install_decisions(world, installs_dec)
+        _record_authorizations(world, authz_dec)
+    # Audit (A5): structural ONLY — the package/binary name and the outcome, never argv/secret.
+    for pkg, outcome in installs_dec.items():
+        if pkg:
+            _audit_event("INSTALL", f"{pkg} -> {outcome}")
+            if outcome == "installed":
+                _audit_event("TOOL_ALLOW", f"{pkg} -> allowed (install)")
+    for b, outcome in authz_dec.items():
+        if b and outcome == "allowed":
+            _audit_event("TOOL_ALLOW", f"{b} -> allowed (prompt)")
     return {}
 
 
@@ -2188,25 +2486,54 @@ def _interrupt_payload(result):
 
 
 def drive_mission(invoke, config, state, prompt=input,
-                  install=offense.toolinstall.install_tool):
-    """Run a mission to completion, handling install-gate interruptions in the
-    REPL. On each interruption, ask the operator per package; `o`/`oui`/`y`/`yes`
-    installs (status `installed`/`failed`), anything else is `declined`; then
-    resume the SAME invocation with the decisions. The apt call and the operator
-    interaction live here, never in the graph. Returns the final (non-interrupted)
-    result."""
+                  install=offense.toolinstall.install_tool,
+                  allow_writer=offense.tool_allowlist.add_allowed_tool):
+    """Run a mission to completion, handling install-gate interruptions in the REPL. The gate
+    carries two lists. For each PACKAGE to install, ONE combined question — install AND
+    authorise; `o`/`oui`/`y`/`yes` installs (status `installed`/`failed`) and, on a real
+    `installed`, persists the tool to the allowlist via `allow_writer` (installer vaut
+    autoriser, A2); anything else is `declined`. For each present BINARY to authorise, one
+    question (`allowed`/`allow_declined`); on `allowed`, persist it too (A3). Then resume the
+    SAME invocation with the decisions `{"installs": {...}, "authorizations": {...}}`. The apt
+    call, the allowlist write and the operator interaction live here, never in the graph.
+    Returns the final (non-interrupted) result."""
+    def _ask(question: str) -> str:
+        # Spec §4.4: end-of-stream (Ctrl-D) at the gate is a REFUSAL, not a crash — treat EOF as
+        # an empty answer, which falls through to the decline branch below.
+        try:
+            return (prompt(question) or "").strip().lower()
+        except EOFError:
+            return ""
+
     result = invoke(state, config)
     while True:
         pending = _interrupt_payload(result)
         if pending is None:
             return result
-        decisions = {}
-        for pkg in pending:
-            answer = (prompt(f"[INSTALL] install '{pkg}'? [o/N] ") or "").strip().lower()
+        if isinstance(pending, dict):
+            installs = pending.get("installs", []) or []
+            authorizations = pending.get("authorizations", []) or []
+        else:                                        # legacy list payload = installs only
+            installs, authorizations = list(pending), []
+        decisions = {"installs": {}, "authorizations": {}}
+        for pkg in installs:
+            _audit_event("TOOL_GATE", f"prompt {pkg}")     # A5: structural (package name only)
+            answer = _ask(f"[INSTALL] installer '{pkg}' et l'autoriser (ajout a l'allowlist) ? [o/N] ")
             if answer in ("o", "oui", "y", "yes"):
-                decisions[pkg] = install(pkg).get("status", "failed")
+                outcome = install(pkg).get("status", "failed")
+                decisions["installs"][pkg] = outcome
+                if outcome == "installed":
+                    allow_writer(pkg)                # installer vaut autoriser (A2)
             else:
-                decisions[pkg] = "declined"
+                decisions["installs"][pkg] = "declined"
+        for b in authorizations:
+            _audit_event("TOOL_GATE", f"prompt {b}")       # A5: structural (binary name only)
+            answer = _ask(f"[OUTIL] autoriser '{b}' (ajout a l'allowlist) ? [o/N] ")
+            if answer in ("o", "oui", "y", "yes"):
+                decisions["authorizations"][b] = "allowed"
+                allow_writer(b)                      # autoriser -> persiste dans l'allowlist (A3)
+            else:
+                decisions["authorizations"][b] = "allow_declined"
         result = invoke(Command(resume=decisions), config)
 
 

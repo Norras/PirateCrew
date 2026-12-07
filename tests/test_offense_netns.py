@@ -329,7 +329,7 @@ def test_run_isolated_requires_scope_and_verify(monkeypatch):
     set_active_scope(Scope.from_lines(["10.0.0.0/24"]))
     monkeypatch.setattr(netns, "verify", lambda scope, run=None: None)
     monkeypatch.setattr(netns, "wrap", lambda argv: ["W", *argv])
-    monkeypatch.setattr("tools.registry._run", lambda argv, timeout=120: seen.append((argv, timeout)) or "ok")
+    monkeypatch.setattr("tools.registry._run_rc", lambda argv, timeout=120: seen.append((argv, timeout)) or (0, "ok"))
     monkeypatch.setenv("PATH", "/opt/tools:/usr/bin")
     assert netns.run_isolated(["id"], timeout=7) == "ok"
     # - `env PATH=...`: sudo resets the environment; the tool must be found
@@ -346,7 +346,7 @@ def test_run_isolated_path_fallback_when_unset(monkeypatch):
     set_active_scope(Scope.from_lines(["10.0.0.0/24"]))
     monkeypatch.setattr(netns, "verify", lambda scope, run=None: None)
     monkeypatch.setattr(netns, "wrap", lambda argv: argv)
-    monkeypatch.setattr("tools.registry._run", lambda argv, timeout=120: seen.append(argv) or "ok")
+    monkeypatch.setattr("tools.registry._run_rc", lambda argv, timeout=120: seen.append(argv) or (0, "ok"))
     monkeypatch.delenv("PATH", raising=False)
     netns.run_isolated(["id"])
     assert seen[0][1] == "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -359,8 +359,8 @@ def test_run_isolated_helper_refusal_is_not_a_tool_result(monkeypatch):
     from scope import set_active_scope
     set_active_scope(Scope.from_lines(["10.0.0.0/24"]))
     monkeypatch.setattr(netns, "verify", lambda scope, run=None: None)
-    monkeypatch.setattr("tools.registry._run",
-                        lambda argv, timeout=120: "pc-netns-exec: namespace pc-offense missing")
+    monkeypatch.setattr("tools.registry._run_rc",
+                        lambda argv, timeout=120: (96, "pc-netns-exec: namespace pc-offense missing"))
     with pytest.raises(netns.NetnsError, match="namespace pc-offense missing.*offense.netns up"):
         netns.run_isolated(["id"])
 
@@ -373,7 +373,7 @@ def test_run_isolated_does_not_run_when_verify_fails(monkeypatch):
     def refuse(scope, run=None):
         raise netns.NetnsError("different set")
     monkeypatch.setattr(netns, "verify", refuse)
-    monkeypatch.setattr("tools.registry._run", lambda argv, timeout=120: ran.append(argv) or "ok")
+    monkeypatch.setattr("tools.registry._run_rc", lambda argv, timeout=120: ran.append(argv) or (0, "ok"))
     with pytest.raises(netns.NetnsError):
         netns.run_isolated(["id"])
     assert ran == []
@@ -401,3 +401,92 @@ def test_main_status(monkeypatch, capsys, linux):
     monkeypatch.setattr(netns, "installed_networks", absent)
     assert netns.main(["status"]) == 1
     assert "absent" in capsys.readouterr().out
+
+
+# --------------------------------------------------------------------------- #
+# B1: timeout surfaced distinctly from "perimeter missing"
+# --------------------------------------------------------------------------- #
+def _fake_clock(*vals):
+    """A `time.monotonic` stand-in returning the given values in order (t0, then t1)."""
+    it = iter(vals)
+    return lambda: next(it)
+
+
+def _patch_run_isolated(monkeypatch, code, out, *, elapsed):
+    """Set up run_isolated's world: active scope, no-op verify/wrap, a fake `_run_rc`
+    returning `(code, out)`, and a fake clock showing `elapsed` seconds between its two reads."""
+    from scope import set_active_scope
+    set_active_scope(Scope.from_lines(["10.0.0.0/24"]))
+    monkeypatch.setattr(netns, "verify", lambda scope, run=None: None)
+    monkeypatch.setattr(netns, "wrap", lambda argv: argv)
+    monkeypatch.setattr("tools.registry._run_rc", lambda argv, timeout=120: (code, out))
+    monkeypatch.setattr(netns, "_clock", _fake_clock(0.0, float(elapsed)))
+
+
+def test_command_timeout_is_not_a_netns_error():
+    # A deadline kill is NOT a missing perimeter: CommandTimeout must stay off the
+    # NetnsError hierarchy, or execute_command would read it as blocked_no_netns.
+    assert not issubclass(netns.CommandTimeout, netns.NetnsError)
+
+
+def test_command_failed_hierarchy():
+    # The non-perimeter failures share a base (`CommandFailed`) so the recon-path callers can
+    # catch ONE type and a new failure mode never escapes to abort the mission (C1/C6/C9). The
+    # base stays off the NetnsError hierarchy (else execute_command reads it as blocked_no_netns).
+    assert issubclass(netns.CommandTimeout, netns.CommandFailed)
+    assert issubclass(netns.CommandNotRunnable, netns.CommandFailed)
+    assert not issubclass(netns.CommandFailed, netns.NetnsError)
+
+
+def test_run_isolated_raises_command_timeout_on_124(monkeypatch):
+    # GNU `timeout -k 5` kills the tool at the deadline (exit 124, or 137 after -k) AND the
+    # deadline really elapsed: run_isolated surfaces that as CommandTimeout, not a result nor block.
+    _patch_run_isolated(monkeypatch, 124, "partial banner", elapsed=120)
+    with pytest.raises(netns.CommandTimeout, match="partial banner"):
+        netns.run_isolated(["id"])                                    # default timeout 120
+
+
+def test_run_isolated_raises_command_timeout_on_137(monkeypatch):
+    # 137 (128+9) = KILL after `-k`, deadline elapsed: still an honest timeout.
+    _patch_run_isolated(monkeypatch, 137, "", elapsed=126)
+    with pytest.raises(netns.CommandTimeout):
+        netns.run_isolated(["id"])
+
+
+def test_run_isolated_early_124_is_the_tools_own_exit_code(monkeypatch):
+    # C9: exit 124 LONG before the deadline is the tool's OWN exit code (GNU `timeout` passes a
+    # command's exit code through), not a deadline kill — it must NOT become a CommandTimeout.
+    _patch_run_isolated(monkeypatch, 124, "tool chose 124", elapsed=1)
+    assert netns.run_isolated(["id"]) == "tool chose 124"
+
+
+def test_run_isolated_early_137_is_a_signal_kill_not_done(monkeypatch):
+    # C9: exit 137 before the deadline = killed by a signal (OOM / external SIGKILL), not a clean
+    # result — an honest failure, never 'done', and NOT mislabelled a timeout.
+    _patch_run_isolated(monkeypatch, 137, "", elapsed=1)
+    with pytest.raises(netns.CommandFailed) as ei:
+        netns.run_isolated(["id"])
+    assert not isinstance(ei.value, netns.CommandTimeout)
+
+
+def test_run_isolated_127_binary_not_runnable(monkeypatch):
+    # C6: GNU `timeout` could not exec the chosen binary (127 = not found): a wrapper name or an
+    # uninstalled tool reached execution. Honest CommandNotRunnable, never a tool result ('done').
+    _patch_run_isolated(monkeypatch, 127, "timeout: failed to run command", elapsed=0)
+    with pytest.raises(netns.CommandNotRunnable):
+        netns.run_isolated(["id"])
+
+
+def test_run_isolated_126_binary_not_executable(monkeypatch):
+    # C6: exit 126 = binary found but not executable. Same honest status.
+    _patch_run_isolated(monkeypatch, 126, "", elapsed=0)
+    with pytest.raises(netns.CommandNotRunnable):
+        netns.run_isolated(["id"])
+
+
+def test_run_isolated_deadline_compares_against_integer_timeout(monkeypatch):
+    # C9: GNU `timeout` receives str(int(timeout)); a fractional timeout must still read a real
+    # deadline kill as a timeout (elapsed >= int(timeout)), not fall through to a 'done' result.
+    _patch_run_isolated(monkeypatch, 124, "banner", elapsed=2)
+    with pytest.raises(netns.CommandTimeout):
+        netns.run_isolated(["id"], timeout=2.9)

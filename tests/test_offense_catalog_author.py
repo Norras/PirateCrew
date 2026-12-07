@@ -91,6 +91,41 @@ def test_author_rejects_prose_tool_name():
     assert author.author_technique("ssh", "ctx",
         llm_invoke=lambda p: json.dumps({**base, "tool": ""})) is not None
 
+
+def test_author_rejects_denylisted_tool_or_argv0():
+    # An llm technique whose declared `tool` OR whose template argv0 is a deny-listed
+    # interpreter/shell/wrapper is rejected at authoring — defense in depth on top of the
+    # execution-time barrier; the agent must never be handed one (A3).
+    base = {"id": "llm.x", "name": "X", "domain": "network", "service": "ssh",
+            "requires": ["none"], "success_signal": "ok", "opens_session": False}
+    seen = []
+    # (1) declared tool is a shell, template binary is fine
+    assert author.author_technique("ssh", "ctx",
+        llm_invoke=lambda p: json.dumps({**base, "tool": "bash",
+                                         "command_template": "nmap -p {port} {target}"}),
+        on_reject=lambda *a: seen.append(a)) is None
+    # (2) template argv0 is an interpreter, tool left empty
+    assert author.author_technique("ssh", "ctx",
+        llm_invoke=lambda p: json.dumps({**base, "tool": "",
+                                         "command_template": "perl -e {param} {target}"})) is None
+    assert seen and "deny-listed" in seen[0][1]
+
+
+def test_author_reject_names_the_denylisted_token_not_the_clean_tool():
+    # C8: the declared `tool` is a real binary but the TEMPLATE's argv0 is the deny-listed one.
+    # The reject must name the argv0 (what would execute), not the clean tool — otherwise the
+    # author learns to avoid the wrong binary.
+    base = {"id": "llm.x", "name": "X", "domain": "network", "service": "ssh",
+            "requires": ["none"], "success_signal": "ok", "opens_session": False}
+    seen = []
+    assert author.author_technique("ssh", "ctx",
+        llm_invoke=lambda p: json.dumps({**base, "tool": "nmap",
+                                         "command_template": "python -c {param} {target}"}),
+        on_reject=lambda *a: seen.append(a)) is None
+    assert seen and "deny-listed" in seen[0][1]
+    assert "python" in seen[0][1] and "nmap" not in seen[0][1]
+
+
 def test_persist_roundtrips_through_loader(tmp_path):
     from state import mission_io
     from catalog.loader import load_catalog

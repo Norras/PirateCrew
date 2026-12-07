@@ -66,7 +66,7 @@ def _setup(n_calls, max_attempts):
 
 def _run(agent, attempts):
     return agent.invoke({"messages": [("user", "go")]},
-                        config={"recursion_limit": 2 * attempts + 6})
+                        config={"recursion_limit": 6 * attempts + 12})   # R6: mirrors node_execute
 
 
 def test_real_react_two_calls_then_stop():

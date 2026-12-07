@@ -427,3 +427,36 @@ def binary_allowed(rendered: str, allow) -> tuple[bool, str]:
         return (True, b)
     except Exception:
         return (False, "invalid allowlist")
+
+
+def classify_binary(rendered: str, allow) -> tuple[str, str | None]:
+    """Classify the binary of `rendered` against `allow`, as a code + the binary name — WITHOUT
+    the frozen wording of `binary_allowed` (which stays the single source of refusal messages).
+
+    Codes: 'invalid' (unparsable/empty, an untrusted path, a non-ascii name — binary None);
+    'deny' (interpreter/shell/wrapper: the deny list wins over `allow`); 'not_allowed' (a bare
+    binary absent from `allow`); 'ok'. Mirrors `binary_allowed`'s checks so the two agree on the
+    yes/no verdict. The A3 pre-check routes on the code: deny/invalid -> set aside (never
+    offered), not_allowed -> ask the operator to authorise, ok -> run. Never raises."""
+    try:
+        a0 = _argv0(rendered)
+        if not a0:
+            return ("invalid", None)
+        if "/" in a0 or "\\" in a0:
+            if (not a0.startswith(_TRUSTED_BIN_PREFIXES) or "\\" in a0
+                    or ".." in a0.split("/")):
+                return ("invalid", None)
+        raw = a0.rpartition("/")[2]
+        if not raw.isascii():
+            return ("invalid", None)
+        b = raw.lower()
+        if not b:
+            return ("invalid", None)
+        if (b in INTERPRETERS_DENY or _VERSIONED_INTERP.match(b)
+                or _VERSIONED_SHELL.match(b)):
+            return ("deny", b)
+        if b not in {a.lower() for a in allow}:
+            return ("not_allowed", b)
+        return ("ok", b)
+    except Exception:
+        return ("invalid", None)

@@ -49,6 +49,14 @@ def _isolate_scope_state(request, monkeypatch, tmp_path):
     scope.set_active_scope(None)
 
 
+@pytest.fixture(autouse=True)
+def _isolate_allowlist(monkeypatch, tmp_path):
+    """The operator tool-allowlist file points at a per-test temp path (absent by default), so no
+    test reads or appends to the real catalog/operator/allowed-tools.txt (A1/A2)."""
+    from offense import tool_allowlist
+    monkeypatch.setattr(tool_allowlist, "ALLOWED_TOOLS_PATH", str(tmp_path / "allowed-tools.txt"))
+
+
 @pytest.fixture
 def local_scope():
     return Scope.from_lines(["127.0.0.1/32"])

@@ -12,6 +12,7 @@ import yaml
 
 from catalog.loader import Technique, _technique_from_dict
 from offense.guardrails import (GuardrailError, _host_candidates, _host_kind,
+                                 binary_of, classify_binary,
                                  destructive_match, host_literals,
                                  shell_metachar, tokenize_argv)
 from offense.toolinstall import valid_tool_name
@@ -175,6 +176,15 @@ def author_technique(service: str, context: str, llm_invoke,
         reject = f"literal host/IP forbidden: {', '.join(host_literals(tpl))}"
     elif tech.tool and not valid_tool_name(tech.tool):
         reject = f"invalid tool name (not a command token): {tech.tool!r}"
+    elif (classify_binary(tpl, set())[0] == "deny"
+          or ((tech.tool or "").strip() and classify_binary(tech.tool, set())[0] == "deny")):
+        # The declared tool OR the template's argv0 is a deny-listed interpreter/shell/wrapper:
+        # the agentic executor would always refuse it (deny wins), so the technique would block
+        # forever and spin the mission. Reject it here too (A3, defense in depth).
+        # C8: name the token actually classified deny — the template's argv0 (what would execute)
+        # when IT is the offender, otherwise the declared tool — never the clean tool by default.
+        reject = ("deny-listed interpreter/shell/wrapper: "
+                  f"{binary_of(tpl) if classify_binary(tpl, set())[0] == 'deny' else (tech.tool or '').strip()}")
     else:
         glued = _materialized_host_literals(tpl)
         if glued:                                     # {target}.evil.com → host forged at render time

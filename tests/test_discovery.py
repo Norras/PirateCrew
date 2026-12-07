@@ -254,3 +254,42 @@ def test_nmap_discover_unreadable_output_is_a_skip():
     up, skip = orch.nmap_discover(["10.0.0.5"], [22], which=_NMAP,
                                   run=lambda a, timeout: "Timeout exceeded (180s) for: nmap -sn")
     assert up == set() and "unreadable" in skip
+
+
+def test_nmap_discover_timeout_is_a_skip_not_a_crash():
+    # C1: run_isolated now raises CommandTimeout (NOT a NetnsError) on a deadline kill. The
+    # discovery pass must stay a skip and let the mission continue, never let the exception
+    # escape node_recon and abort the whole mission.
+    def _run(argv, timeout):
+        raise orch.offense.netns.CommandTimeout("partial")
+    up, skip = orch.nmap_discover(["10.0.0.5"], [22], run=_run, which=_NMAP)
+    assert up == set() and skip and "time" in skip.lower()
+
+
+@pytest.mark.real_identify
+def test_nmap_identify_timeout_is_a_skip_not_a_crash():
+    # C1: same for the `-sV` identification pass (called from identify_services): a deadline
+    # kill is a skip, not a crash. real_identify: the conftest stub is bypassed.
+    def _run(argv, timeout):
+        raise orch.offense.netns.CommandTimeout("partial")
+    found, skip = orch.nmap_identify([("10.0.0.5", 22)], run=_run, which=_NMAP)
+    assert found == {} and skip and "time" in skip.lower()
+
+
+def test_nmap_discover_not_runnable_is_a_skip_not_a_crash():
+    # C6/C9: run_isolated also raises CommandNotRunnable (binary not runnable, exit 126/127) and
+    # CommandFailed (early signal kill) — new siblings of CommandTimeout. nmap_discover must catch
+    # the shared base so neither escapes node_recon to abort the mission (same contract as C1).
+    def _run(argv, timeout):
+        raise orch.offense.netns.CommandNotRunnable("binary not runnable")
+    up, skip = orch.nmap_discover(["10.0.0.5"], [22], run=_run, which=_NMAP)
+    assert up == set() and skip
+
+
+@pytest.mark.real_identify
+def test_nmap_identify_not_runnable_is_a_skip_not_a_crash():
+    # C6/C9: same for the `-sV` identification pass.
+    def _run(argv, timeout):
+        raise orch.offense.netns.CommandNotRunnable("binary not runnable")
+    found, skip = orch.nmap_identify([("10.0.0.5", 22)], run=_run, which=_NMAP)
+    assert found == {} and skip
